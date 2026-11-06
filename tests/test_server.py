@@ -164,6 +164,21 @@ class ServerTest(unittest.TestCase):
         with open(self.runlog) as f:
             return [json.loads(line) for line in f]
 
+    def test_scope_breach_is_flagged_on_the_result_and_logged(self):
+        err, body = self.call({"prompt": "x", "cwd": self.work},
+                              FAKE_CMDS=[["rg --files /work", 0], ["rg -n a .", 0]])
+        self.assertFalse(err)
+        self.assertTrue(body["ok"])  # flagged, not refused
+        self.assertEqual([b["paths"] for b in body["observed"]["scope_breach"]], [["/work"]])
+        self.assertEqual(body["observed"]["scope_unjudged"], [])
+        run = self.runs()[-1]
+        self.assertEqual((run["scope_breaches"], run["scope_unjudged"]), (1, 0))
+
+    def test_allowed_roots_must_be_absolute_paths(self):
+        err, body = self.call({"prompt": "x", "cwd": self.work, "allowed_roots": ["rel"]})
+        self.assertTrue(err)
+        self.assertIn("allowed_roots", body)
+
     # --- protocol ---------------------------------------------------------------
 
     def test_initialize_and_list(self):

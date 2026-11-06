@@ -53,7 +53,7 @@ here instead.
 
 ## The tool
 
-`codex(prompt, cwd, sandbox?, report?, worktree?, model?)`
+`codex(prompt, cwd, sandbox?, report?, worktree?, model?, allowed_roots?)`
 
 | Argument | Meaning |
 |---|---|
@@ -63,6 +63,7 @@ here instead.
 | `report` | `task` or `review`: Codex answers in the fixed JSON shape in `codex_mcp/reports.json`. |
 | `worktree` | Run in a new worktree off `HEAD`, under `<git dir>/codex-worktrees/`, on branch `codex/<name>`. Uncommitted changes in the main tree are not in it. |
 | `model` | Codex model override. |
+| `allowed_roots` | Absolute paths a run may touch besides its working directory (the worktree, with `worktree: true`). They only feed `observed.scope_breach`; nothing is blocked. |
 
 The result is one JSON object:
 
@@ -72,6 +73,8 @@ The result is one JSON object:
 | `message`, `report` | Codex's final message, and the parsed report when one was asked for. |
 | `observed.commands` | Every shell command Codex ran, with its exit code. |
 | `observed.files_changed` | Files that differ in a git snapshot taken before and after the run. Codex edits through shell commands, which emit no file-change event, so the snapshot is the evidence. Outside a git repo this is `null` (unknown), never `[]`. |
+| `observed.scope_breach` | One entry per observed command that names a path outside the working directory and `allowed_roots`, or under `~/.codex`, `~/.claude/plugins` or `~/.claude/skills` (reason `agent instruction cache`, flagged even inside a root). Each entry has `command`, `paths` and `reason`. Shell wrappers (`bash -lc`) and chains (`&&`, `\|\|`, `;`, `\|`) are unpacked, and a leading `cd` is followed. A token counts as a path when it is absolute, starts with `~` or has a `..` segment, unless it holds regex characters. `[]` means every judged command stayed inside. It flags and does not block: an enforced allowlist is planned for when a path argument can be told from a pattern reliably. |
+| `observed.scope_unjudged` | Commands the judge could not parse (bad quoting, a path built by the shell such as `$HOME/x`), so unknown stays apart from clean. |
 | `mismatch` | With `report: "task"`: files Codex claimed but did not change, and files it changed but did not claim. |
 | `limited` | When Codex hit the ChatGPT usage limit: `until`, when Codex said it resets (local time, ISO 8601, or `null` when no time could be read), and `said`, its own words. `null` otherwise. |
 | `worktree` | The worktree's path, branch and base commit, when one was made. |

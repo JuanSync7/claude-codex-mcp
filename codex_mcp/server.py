@@ -45,6 +45,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import subprocess
@@ -110,6 +111,119 @@ def kill_running():
             _killed.add(pid)
 
 
+# --- scope judge: flags, never blocks ------------------------------------------------
+
+_SHELLS = {"bash", "sh", "zsh", "dash"}
+_PATTERN_CHARS = set("^$()|[]{}+? \t")  # a token with one of these is a pattern, not a path
+_CACHE_DIRS = (".codex", os.path.join(".claude", "plugins"), os.path.join(".claude", "skills"))
+
+
+def _under(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _real(path):
+    return os.path.realpath(path) if os.path.exists(path) else os.path.normpath(path)
+
+
+def _path_shaped(tok):
+    return (tok.startswith("/") or tok.startswith("~") or ".." in tok.split("/")) \
+        and not (set(tok) & _PATTERN_CHARS)
+
+
+def _split_chain(tokens):
+    simple, cur = [], []
+    for t in tokens:
+        if t in ("&&", "||", ";", "|", "&", ";;"):
+            if cur:
+                simple.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        simple.append(cur)
+    return simple
+
+
+def _lex(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    return list(lex)
+
+
+def judge_scope(commands, run_dir, extra_roots):
+    """(breaches, unjudged) for the observed commands. A breach names a path outside the run
+    directory and `extra_roots`, or under an agent instruction cache; a command that cannot be
+    parsed is unjudged, which is not the same as clean. Flags only: nothing is blocked."""
+    roots = [os.path.normpath(r) for r in [run_dir] + list(extra_roots)]
+    roots += [os.path.realpath(r) for r in roots]
+    home = os.path.expanduser("~")
+    caches = []
+    for d in _CACHE_DIRS:
+        caches += [os.path.join(home, d), os.path.realpath(os.path.join(home, d))]
+    breaches, unjudged = [], []
+
+    def judge_simple(toks, cwd, found):
+        """Judge one simple command; returns the cwd for the commands after it."""
+        if not toks:
+            return cwd
+        if os.path.basename(toks[0]) in _SHELLS:
+            for i, t in enumerate(toks[1:], 1):
+                if t.startswith("-") and not t.startswith("--") and "c" in t:
+                    if i + 1 >= len(toks):
+                        raise ValueError("shell -c without a script")
+                    run_text(toks[i + 1], cwd, found, depth=1)
+                    return cwd
+        args = []
+        for t in toks[1:]:
+            if t.startswith("-"):
+                t = t.partition("=")[2] if "=" in t else ""
+            if t:
+                args.append(t)
+        for t in args:
+            if t.startswith("$") or "$(" in t or "`" in t:
+                raise ValueError("path built by the shell: %s" % t)
+        paths = [t for t in args if _path_shaped(t)]
+        if toks[0] == "cd":
+            if not args or args[0] == "-":
+                raise ValueError("cd target unknown")
+            paths = paths[:1]
+        for t in paths:
+            full = os.path.expanduser(t)
+            full = os.path.normpath(full if os.path.isabs(full) else os.path.join(cwd, full))
+            real = _real(full)
+            if any(_under(full, c) or _under(real, c) for c in caches):
+                found.append((t, "agent instruction cache"))
+            elif not any(_under(real, r) for r in roots):
+                found.append((t, "outside the allowed roots"))
+        if toks[0] == "cd" and paths:
+            t = os.path.expanduser(paths[0])
+            return os.path.normpath(t if os.path.isabs(t) else os.path.join(cwd, t))
+        return cwd
+
+    def run_text(text, cwd, found, depth=0):
+        if depth > 3:
+            raise ValueError("shell wrappers nested too deep")
+        for toks in _split_chain(_lex(text)):
+            cwd = judge_simple(toks, cwd, found)
+
+    for c in commands:
+        text = c.get("command")
+        if not isinstance(text, str) or not text.strip():
+            unjudged.append({"command": text, "reason": "not a command string"})
+            continue
+        found = []
+        try:
+            run_text(text, run_dir, found)
+        except ValueError as e:
+            unjudged.append({"command": text, "reason": str(e)})
+            continue
+        if found:
+            breaches.append({"command": text, "paths": [p for p, _ in found],
+                             "reason": "; ".join(sorted({r for _, r in found}))})
+    return breaches, unjudged
+
+
 def tool_def():
     return {
         "name": "codex",
@@ -121,6 +235,10 @@ def tool_def():
             "`mismatch`. sandbox=workspace-write lets it edit files under cwd; worktree=true "
             "runs it in a fresh git worktree off HEAD (uncommitted main-tree changes are not "
             "in it) and returns its path and branch for you to review and merge. "
+            "allowed_roots (absolute paths) are added to cwd as the places a run may "
+            "touch: observed.scope_breach lists commands that named a path outside them "
+            "(or under an agent instruction cache), observed.scope_unjudged those it could "
+            "not parse. It only flags; it does not block (enforcement is planned). "
             "report=task|review makes it answer in a fixed JSON shape. A cwd the sandbox "
             "cannot see is refused before Codex runs, and a review that changed files (or "
             "could have, unseen) is void. Each call is "
@@ -140,6 +258,10 @@ def tool_def():
                 "worktree": {"type": "boolean",
                              "description": "Run in a new git worktree (needs a git repo)."},
                 "model": {"type": "string", "description": "Codex model override."},
+                "allowed_roots": {"type": "array", "items": {"type": "string"},
+                                  "description": "Absolute paths besides cwd that the run may "
+                                                 "touch; commands naming a path outside are "
+                                                 "flagged in observed.scope_breach."},
             },
             "required": ["prompt", "cwd"],
             "additionalProperties": False,
@@ -394,6 +516,10 @@ def run_codex(args):
     report_kind = args.get("report")
     want_wt = bool(args.get("worktree"))
     model = args.get("model")
+    roots = args.get("allowed_roots") or []
+    if not isinstance(roots, list) or not all(isinstance(r, str) and os.path.isabs(r)
+                                              for r in roots):
+        return tool_result("allowed_roots must be a list of absolute paths: %r" % (roots,), True)
     if not isinstance(prompt, str) or not prompt.strip():
         return tool_result("prompt is required", True)
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
@@ -532,12 +658,15 @@ def run_codex(args):
             error = ("review void: the %s sandbox could write and the files changed are "
                      "unknown (%s)" % (sandbox, basis))
 
+    scope_breach, scope_unjudged = judge_scope(commands, run_dir, roots)
+
     body = {
         "ok": error is None,
         "error": error,
         "message": message,
         "report": report,
-        "observed": {"commands": commands, "files_changed": files, "files_basis": basis},
+        "observed": {"commands": commands, "files_changed": files, "files_basis": basis,
+                     "scope_breach": scope_breach, "scope_unjudged": scope_unjudged},
         "mismatch": mismatch,
         "limited": limited,
         "worktree": worktree,
@@ -551,7 +680,8 @@ def run_codex(args):
         "model": model, "report": report_kind, "ok": body["ok"], "exit": rc,
         "error": error and error[:300], "limited_until": limited and limited["until"],
         "duration_s": duration, "usage": usage, "spend": "chatgpt-quota (notional)",
-        "commands": len(commands), "files_changed": None if files is None else len(files),
+        "commands": len(commands), "scope_breaches": len(scope_breach),
+        "scope_unjudged": len(scope_unjudged), "files_changed": None if files is None else len(files),
         "prompt_head": prompt[:200],
     })
     return tool_result(json.dumps(body, indent=1), error is not None)
