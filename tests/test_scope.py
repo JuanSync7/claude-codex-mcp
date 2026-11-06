@@ -75,9 +75,10 @@ class ScopeTest(unittest.TestCase):
         breach, _ = self.judge(["ls . && cat /etc/hosts | head -1"])
         self.assertEqual(breach[0]["paths"], ["/etc/hosts"])
 
-    def test_regex_like_token_that_starts_as_a_path_is_unjudged_not_clean(self):
-        breach, unjudged = self.judge(["rg '/(a|b)/' ."])
-        self.assertEqual((breach, len(unjudged)), ([], 1))
+    def test_search_pattern_that_looks_like_a_path_is_a_pattern(self):
+        self.assertEqual(self.judge(["rg '/(a|b)/' .", "rg -e '/x/' .", "grep -rn /y/ ."]),
+                         ([], []))
+        self.assertEqual(len(self.judge(["rg --include-dir /outside foo"])[1]), 1)
 
     def test_pattern_not_path_shaped_is_ignored(self):
         self.assertEqual(self.judge(["rg '(a|b)+ x' ."]), ([], []))
@@ -91,16 +92,21 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(len(self.judge(['cat "/outside/a b"'])[0]), 1)
         self.assertEqual(len(self.judge(['cat "/x/wt/a b"'])[0]), 0)
 
-    def test_glob_and_brace_paths_are_judged_by_their_literal_prefix(self):
-        for line in ("ls /work/*", "ls /etc/{a,b}", "ls /vols/x?", "ls /x/wt*"):
+    def test_glob_paths_are_judged_by_their_literal_prefix(self):
+        for line in ("ls /work/*", "ls /vols/x?", "ls /x/wt*"):
             self.assertEqual(len(self.judge([line])[0]), 1, line)
-        self.assertEqual(self.judge(["ls /x/wt/*.py", "ls /x/wt/{a,b}"]), ([], []))
-        self.assertEqual(len(self.judge(["ls /x/wt/{..,a}"])[1]), 1)
+        self.assertEqual(self.judge(["ls /x/wt/*.py"]), ([], []))
+        self.assertEqual(len(self.judge(["ls /*/wt"])[1]), 1)  # glob before the last part
+
+    def test_brace_is_unjudged(self):
+        for line in ("ls /etc/{a,b}", "ls /x/wt/{a,b}", "cat {/etc,/tmp}/passwd",
+                     "cat ~{root,root}/.profile", "ls /x/wt/{..,a}"):
+            breach, unjudged = self.judge([line])
+            self.assertEqual((breach, len(unjudged)), ([], 1), line)
 
     def test_attached_and_separate_option_paths_are_judged(self):
-        self.assertEqual(len(self.judge(["make -C/outside"])[0]), 1)
-        self.assertEqual(len(self.judge(["rg --include-dir /outside foo"])[0]), 1)
-        self.assertEqual(len(self.judge(["rg --path=/outside foo"])[0]), 1)
+        self.assertEqual(len(self.judge(["ls -C/outside"])[0]), 1)
+        self.assertEqual(len(self.judge(["rg --glob=/outside foo"])[0]), 1)
 
     def test_interpreter_script_arguments_are_unjudged(self):
         for line in ("python3 -c 'open(\"/etc/passwd\")'", "perl -e 'print 1'",
@@ -110,12 +116,50 @@ class ScopeTest(unittest.TestCase):
 
     def test_wrappers_are_stripped_before_judging(self):
         for line in ('env bash -lc "cat /outside/secret"', "env A=1 cat /outside/s",
-                     "sudo -u bob cat /outside/s", "timeout 5 cat /outside/s",
-                     "nice -n 5 cat /outside/s", "nohup cat /outside/s",
-                     "FOO=1 command cat /outside/s", "xargs -n1 cat /outside/s",
+                     "sudo cat /outside/s", "timeout 5 cat /outside/s",
+                     "nohup cat /outside/s", "FOO=1 command cat /outside/s",
                      "time exec cat /outside/s"):
             self.assertEqual(len(self.judge([line])[0]), 1, line)
         self.assertEqual(self.judge(["env A=1 timeout 5 rg -n foo ."]), ([], []))
+
+    def test_wrapper_with_an_option_or_stdin_arguments_is_unjudged(self):
+        for line in ("env -C/etc cat passwd", "env -iC/etc cat passwd",
+                     "sudo -D/etc cat passwd", "xargs -a/etc/passwd echo",
+                     "/usr/bin/time -o/tmp/x true", "xargs cat", "nice -n 5 cat x"):
+            breach, unjudged = self.judge([line])
+            self.assertEqual((breach, len(unjudged)), ([], 1), line)
+
+    def test_unknown_program_and_interpreter_scripts_are_unjudged(self):
+        for line in ("make -C/outside", "node -p 'require(\"fs\")'", "perl -p -e 1",
+                     "awk 'BEGIN{getline x < \"/etc/passwd\"}'",
+                     "python3 -m timeit 'open(1)'", "python3", "bash",
+                     "find . -exec cat /etc/passwd ;", "git -c core.pager=x log"):
+            breach, unjudged = self.judge([line])
+            self.assertEqual((breach, len(unjudged)), ([], 1), line)
+        self.assertEqual(self.judge(["python3 tools/x.py a b"]), ([], []))
+        self.assertEqual(len(self.judge(["python3 /outside/x.py"])[0]), 1)
+
+    def test_allowlisted_tools_are_judged(self):
+        self.assertEqual(len(self.judge(["find /outside -name x"])[0]), 1)
+        self.assertEqual(self.judge(["find . -name '*.py' -type f"]), ([], []))
+        self.assertEqual(len(self.judge(["git -C /outside log"])[0]), 1)
+        self.assertEqual(self.judge(["git -C /x/wt log -- a"]), ([], []))
+        self.assertEqual(len(self.judge(["sed -n 1,5p /outside/f"])[0]), 1)
+        self.assertEqual(len(self.judge(["sed -e 'w /tmp/x' a"])[1]), 1)
+        self.assertEqual(len(self.judge(["echo hi > /outside/f"])[0]), 1)
+        self.assertEqual(self.judge(["ls 2>/dev/null", "ls 2>&1"]), ([], []))
+
+    def test_cd_in_a_pipeline_or_after_a_condition_does_not_carry_forward(self):
+        for line in ("cd sub | cat ../etc/passwd", "false && cd sub ; cat ../etc/passwd",
+                     "cd sub || cat ../etc/passwd", "cd sub && ls ; cat ../etc/passwd",
+                     "ls & cd sub ; cat ../etc/passwd"):
+            breach, unjudged = self.judge([line])
+            self.assertEqual((breach, len(unjudged)), ([], 1), line)
+        self.assertEqual(self.judge(["cd sub ; cat ../a", "cd sub\ncat ../a"]), ([], []))
+
+    def test_breach_in_a_recognised_part_survives_an_unjudged_part(self):
+        breach, unjudged = self.judge(["cat /etc/hosts ; make all"])
+        self.assertEqual((len(breach), len(unjudged)), (1, 1))
 
     def test_cd_with_several_arguments_is_unjudged(self):
         breach, unjudged = self.judge(["cd . /outside && ls"])
@@ -148,6 +192,21 @@ class ScopeTest(unittest.TestCase):
 
     def test_subshell_is_unjudged(self):
         self.assertEqual(len(self.judge(["(cd /x/wt && ls)"])[1]), 1)
+
+    def test_separators_without_spaces_split_the_same_everywhere(self):
+        for line in ("true;sh -c 'cat /etc/passwd'", "true\nsh -c 'cat /etc/passwd'",
+                     "true&&bash -lc 'cat /etc/passwd'", "ls|cat /etc/passwd"):
+            self.assertEqual(len(self.judge([line])[0]), 1, line)
+
+    def test_tokens_do_not_depend_on_the_python_version(self):
+        t = self.server._tokenize
+        def shape(text):
+            return [(type(x).__name__, getattr(x, "text", str(x))) for x in t(text)]
+        self.assertEqual(shape("a;b\nc&&d||e|f 'g h' \"i $j\" k\\ l 2>&1"), [
+            ("_Word", "a"), ("_Op", ";"), ("_Word", "b"), ("_Op", "\n"), ("_Word", "c"),
+            ("_Op", "&&"), ("_Word", "d"), ("_Op", "||"), ("_Word", "e"), ("_Op", "|"),
+            ("_Word", "f"), ("_Word", "g h"), ("_Word", "i $j"), ("_Word", "k l"),
+            ("_Word", "2"), ("_Op", ">&"), ("_Word", "1")])
 
     # --- class D: the judge never breaks a result ------------------------------------
 

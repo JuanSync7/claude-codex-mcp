@@ -45,7 +45,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import signal
 import socket
 import subprocess
@@ -112,25 +111,169 @@ def kill_running():
 
 
 # --- scope judge: flags, never blocks ------------------------------------------------
-# Principle: when the judge cannot be sure a token is not an outside path, the command is
-# unjudged, never clean. A breach reported clean is the failure this flag exists to prevent.
+# The judge calls a command clean only when it recognises the command's whole shape: a
+# program on a short allowlist whose path arguments it can name, with options it knows.
+# Everything else (an unknown program, a wrapper carrying an option, a brace, a $, a
+# subshell, a heredoc, an interpreter script it cannot read) is unjudged, never clean.
+# It uses its own tokenizer, so the result does not depend on the shlex of the Python
+# that runs the server.
 
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh"}
-_INTERPRETERS = re.compile(r"^(python[\d.]*|perl|ruby|node|nodejs|php|lua|tclsh|osascript)$")
-_SEPARATORS = set(";&|\n")
-_WILD = "*?[{"          # a glob or brace character: the path is only known up to here
-_REGEX = "()|^$+\\"      # a regex character in a path-shaped token: not a path we can resolve
+_INTERPRETERS = re.compile(r"^(python[\d.]*|perl|ruby|node|nodejs|deno|php|lua|tclsh)$")
+# awk-like programs take program text, not a file, as their first argument: not on the allowlist
+_WRAPPERS = {"env", "sudo", "time", "timeout", "nohup", "nice", "command", "exec", "xargs"}
+_INERT = {"echo", "printf", "true", "false", "pwd", "date", "sleep", "tr", "whoami",
+          "hostname", "id", "uname", ":"}
 _CACHE_DIRS = (".codex", os.path.join(".claude", "plugins"), os.path.join(".claude", "skills"))
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# wrapper -> options that take a separate value (skipped); None marks options we cannot follow
-_WRAPPERS = {
-    "env": ({"-u", "--unset"}, {"-C", "--chdir", "-S", "--split-string"}),
-    "sudo": ({"-u", "-g", "-h", "-p", "-U", "-r", "-t"}, {"-D", "-C", "-R"}),
-    "nice": ({"-n"}, set()), "nohup": (set(), set()), "command": (set(), set()),
-    "exec": ({"-a"}, set()), "time": (set(), set()),
-    "timeout": ({"-s", "-k", "--signal", "--kill-after"}, set()),
-    "xargs": ({"-I", "-n", "-P", "-d", "-L", "-E", "-s", "-l", "-i"}, {"-a", "--arg-file"}),
+_DURATION = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+_SEP_OPS = {";", "\n", "&&", "||", "|", "|&", "&"}
+_SED_SCRIPT = re.compile(
+    r"^\s*(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?!?)?[pdq=]\s*$"
+    r"|^\s*s/[^/]*/[^/]*/[gpiI0-9]*\s*$")
+# Tools whose path arguments are all their positional words (after a pattern, if "pat").
+_TOOLS = {
+    "cat": {}, "tac": {}, "nl": {}, "wc": {}, "ls": {}, "stat": {}, "file": {}, "du": {},
+    "diff": {}, "cmp": {}, "sort": {}, "uniq": {}, "basename": {}, "dirname": {},
+    "realpath": {}, "readlink": {},
+    "head": {"val": "nc"}, "tail": {"val": "nc"},
+    "rg": {
+        "pat": True, "strict": True, "patopt": "ef", "files": {"files", "type-list"},
+        "short": "nNiSsvwxFlcLHhuUzaIoqpP", "val": "egtTABCmjMErfd",
+        "long": {"files", "hidden", "no-ignore", "no-ignore-vcs", "no-ignore-parent",
+                 "ignore-case", "case-sensitive", "smart-case", "line-number",
+                 "no-line-number", "fixed-strings", "word-regexp", "line-regexp", "count",
+                 "count-matches", "files-with-matches", "files-without-match", "heading",
+                 "no-heading", "with-filename", "no-filename", "invert-match", "multiline",
+                 "multiline-dotall", "null", "only-matching", "quiet", "stats", "trim",
+                 "vimgrep", "no-messages", "follow", "text", "binary", "unrestricted",
+                 "no-config", "column", "no-column", "json", "sort-files", "type-list"},
+        "lval": {"regexp", "file", "glob", "iglob", "type", "type-not", "type-add",
+                 "max-depth", "maxdepth", "max-count", "context", "after-context",
+                 "before-context", "threads", "replace", "encoding", "sort", "sortr",
+                 "colors", "color", "max-columns", "max-filesize", "ignore-file"},
+        "lpat": {"regexp", "file"}},
+    "grep": {
+        "pat": True, "strict": True, "patopt": "ef", "files": set(),
+        "short": "rRnivlLcHhwxFEPIsaoqZTbuUVz", "val": "efmABCdD",
+        "long": {"recursive", "dereference-recursive", "line-number", "ignore-case",
+                 "no-ignore-case", "invert-match", "files-with-matches",
+                 "files-without-match", "count", "with-filename", "no-filename",
+                 "word-regexp", "line-regexp", "fixed-strings", "extended-regexp",
+                 "perl-regexp", "only-matching", "quiet", "silent", "no-messages", "text",
+                 "null", "initial-tab", "byte-offset", "null-data", "binary"},
+        "lval": {"regexp", "file", "max-count", "after-context", "before-context",
+                 "context", "include", "exclude", "exclude-dir", "exclude-from", "label",
+                 "color", "binary-files", "directories", "devices"},
+        "lpat": {"regexp", "file"}},
+    "sed": {
+        "pat": True, "strict": True, "patopt": "e", "files": set(), "script": _SED_SCRIPT,
+        "short": "nEsrzi", "val": "ef", "danger": "f",
+        "long": {"quiet", "silent", "regexp-extended", "separate", "null-data", "in-place"},
+        "lval": {"expression"}, "lpat": {"expression"}, "ldanger": {"file"}},
 }
+_FIND_NOARG = {"-print", "-print0", "-o", "-a", "-not", "!", "(", ")", "-empty", "-prune",
+               "-true", "-false", "-readable", "-writable", "-executable"}
+_FIND_ARG = {"-name", "-iname", "-type", "-maxdepth", "-mindepth", "-size", "-mtime",
+             "-mmin", "-atime", "-ctime", "-regex", "-iregex", "-user", "-group", "-perm",
+             "-newer", "-path", "-ipath", "-wholename", "-lname", "-xtype", "-links"}
+_GIT_SUBCOMMANDS = {"status", "log", "diff", "show", "ls-files", "rev-parse", "blame",
+                    "cat-file", "grep", "describe", "shortlog", "ls-tree", "rev-list",
+                    "diff-tree", "show-ref"}
+_GIT_GLOBAL_OK = {"--no-pager", "-P", "--no-optional-locks"}
+
+
+class _Word(object):
+    """One shell word: its text after quote removal, and what the shell would still expand."""
+    __slots__ = ("text", "dyn", "wild", "brace")
+
+    def __init__(self):
+        self.text, self.dyn, self.wild, self.brace = "", False, [], False
+
+
+class _Op(str):
+    """A shell operator token (a separator, a redirection, a parenthesis)."""
+
+
+def _tokenize(text):
+    """Words and operators of one shell line; ValueError for what it cannot read (an open
+    quote, a heredoc, a trailing backslash). Written out by hand so that the tokens are the
+    same on every Python that can run the server."""
+    toks, cur, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t\r" or c == "\n" or c in ";&|<>()":
+            if cur is not None:
+                toks.append(cur)
+                cur = None
+            i += 1
+            if c == "\n":
+                toks.append(_Op("\n"))
+            elif c in ";&|<>()":
+                two, three = text[i - 1:i + 1], text[i - 1:i + 2]
+                if two == "<<":
+                    raise ValueError("heredoc")
+                if three == "&>>":
+                    op = three
+                elif two in ("&&", "||", "|&", "&>", ">>", ">&", ">|", "<&", "<>"):
+                    op = two
+                elif two == ";;":
+                    op = ";"
+                    i += 1
+                else:
+                    op = c
+                i += len(op) - 1 if op != ";" or two != ";;" else 0
+                toks.append(_Op(op))
+            continue
+        if cur is None:
+            cur = _Word()
+        if c == "\\":
+            if i + 1 >= n:
+                raise ValueError("trailing backslash")
+            if text[i + 1] != "\n":
+                cur.text += text[i + 1]
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise ValueError("unterminated quote")
+            cur.text += text[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while True:
+                if i >= n:
+                    raise ValueError("unterminated quote")
+                ch = text[i]
+                if ch == '"':
+                    i += 1
+                    break
+                if ch == "\\" and i + 1 < n and text[i + 1] in '"\\$`\n':
+                    if text[i + 1] != "\n":
+                        cur.text += text[i + 1]
+                    i += 2
+                    continue
+                if ch in "$`":
+                    cur.dyn = True
+                cur.text += ch
+                i += 1
+        else:
+            if c == "#" and cur.text == "" and not cur.dyn:
+                while i < n and text[i] != "\n":
+                    i += 1
+                cur = None
+                continue
+            if c in "$`":
+                cur.dyn = True
+            elif c == "{":
+                cur.brace = True
+            elif c in "*?[":
+                cur.wild.append(len(cur.text))
+            cur.text += c
+            i += 1
+    if cur is not None:
+        toks.append(cur)
+    return toks
 
 
 def _under(path, root):
@@ -141,169 +284,344 @@ def _real(path):
     return os.path.realpath(path) if os.path.exists(path) else os.path.normpath(path)
 
 
-def _path_shaped(tok):
-    return tok.startswith("/") or tok.startswith("~") or ".." in tok.split("/")
+def _shaped(text):
+    return text.startswith("/") or text.startswith("~") or ".." in text.split("/")
 
 
-def _split_chain(tokens):
-    simple, cur = [], []
-    for t in tokens:
-        if t in ("(", ")"):
-            raise ValueError("subshell or group")
-        if set(t) <= _SEPARATORS:
-            if cur:
-                simple.append(cur)
-            cur = []
-        else:
-            cur.append(t)
-    if cur:
-        simple.append(cur)
-    return simple
-
-
-def _lex(text):
-    if "<<" in text:  # heredoc body lines are data; telling them from commands is unreliable
-        raise ValueError("heredoc")
-    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n")
-    lex.whitespace = " \t\r"  # a newline separates commands, so the lexer must not swallow it
-    lex.whitespace_split = True
-    return list(lex)
-
-
-def _unwrap(toks):
-    """The real command after VAR=val assignments and known wrappers (env, sudo, ...)."""
-    while toks:
-        if _ASSIGN.match(toks[0]):
-            toks = toks[1:]
-            continue
-        name = os.path.basename(toks[0])
-        if name not in _WRAPPERS:
-            return toks
-        takes, unfollowable = _WRAPPERS[name]
-        need_duration = name == "timeout"
-        i = 1
-        while i < len(toks):
-            t = toks[i]
-            if t.partition("=")[0] in unfollowable:
-                raise ValueError("%s option %s changes the directory or carries a script"
-                                 % (name, t))
-            if t in takes:
-                i += 2
-            elif t.startswith("-") and len(t) > 1:
-                i += 1
-            elif need_duration:
-                need_duration = False
-                i += 1
-            elif name == "env" and _ASSIGN.match(t):
-                i += 1
-            else:
-                break
-        toks = toks[i:]
-    return toks
+def _wild_in(text):
+    return [i for i, c in enumerate(text) if c in "*?["]
 
 
 def judge_scope(commands, run_dir, extra_roots):
     """(breaches, unjudged) for the observed commands. A breach names a path outside the run
     directory and `extra_roots`, or under an agent instruction cache; a command the judge
-    cannot parse or cannot be sure of is unjudged, which is not the same as clean. Flags
-    only: nothing is blocked."""
+    does not recognise in full is unjudged, which is not the same as clean. Flags only:
+    nothing is blocked."""
     roots = [os.path.normpath(r) for r in [run_dir] + list(extra_roots)]
     roots += [os.path.realpath(r) for r in roots]
     home = os.path.expanduser("~")
     caches = []
     for d in _CACHE_DIRS:
         caches += [os.path.join(home, d), os.path.realpath(os.path.join(home, d))]
-    breaches, unjudged = [], []
 
-    def resolve(tok, cwd):
-        """The directory or file a path token names, known up to its first wildcard."""
-        full = os.path.expanduser(tok)
-        wild = [full.index(c) for c in _WILD if c in full]
-        cut = min(wild) if wild else None
-        if cut is not None:
-            if ".." in full[cut:]:
-                raise ValueError("wildcard before a .. segment: %s" % tok)
-            full = full[:cut]
-            if not full.endswith("/"):
-                full = os.path.dirname(full) or "."  # a partial name: its parent is the floor
-        elif any(c in full for c in _REGEX):
-            raise ValueError("regex-like path token: %s" % tok)
-        return os.path.normpath(full if os.path.isabs(full) else os.path.join(cwd, full))
+    def resolve(text, wild, base):
+        """The path a token names, known up to its first wildcard; None when it is relative
+        to a base we no longer know. A glob is only allowed in the last component."""
+        if text == "~" or text.startswith("~/") or not text.startswith("~"):
+            pass
+        else:
+            raise ValueError("tilde form: %s" % text)
+        if wild:
+            if any(i < text.rfind("/") for i in wild):
+                raise ValueError("glob before the last component: %s" % text)
+            text = text[:min(wild)]
+            if not text.endswith("/"):
+                text = os.path.dirname(text) or "."
+        text = os.path.expanduser(text)
+        if not os.path.isabs(text):
+            if base is None:
+                if ".." in text.split("/"):
+                    raise ValueError("relative .. path after a directory change we lost")
+                return None
+            text = os.path.join(base, text)
+        return os.path.normpath(text)
 
-    def check(tok, cwd, found):
-        full = resolve(tok, cwd)
+    def check(text, wild, base, found):
+        full = resolve(text, wild, base)
+        if full is None or full == "/dev/null":
+            return full
         real = _real(full)
         if any(_under(full, c) or _under(real, c) for c in caches):
-            found.append((tok, "agent instruction cache"))
+            found.append((text, "agent instruction cache"))
         elif not any(_under(real, r) for r in roots):
-            found.append((tok, "outside the allowed roots"))
+            found.append((text, "outside the allowed roots"))
         return full
 
-    def judge_simple(toks, cwd, found):
-        """Judge one simple command; returns the base directory for the commands after it."""
-        toks = _unwrap(toks)
-        if not toks:
-            return cwd
-        name = os.path.basename(toks[0])
-        rest = toks[1:]
-        if name in _SHELLS:
-            for i, t in enumerate(rest):
-                if t.startswith("-") and not t.startswith("--") and "c" in t:
-                    if i + 1 >= len(rest):
-                        raise ValueError("shell -c without a script")
-                    run_text(rest[i + 1], cwd, found, depth=1)
-                    return cwd
-        elif _INTERPRETERS.match(name):
-            if any(t.startswith("-") and not t.startswith("--") and set(t[1:]) & set("ceEf")
-                   or t in ("--eval", "--exec", "--command") for t in rest):
-                raise ValueError("%s carries a script" % name)
-        else:  # an unknown wrapper (ssh, find -exec, ...) that carries a shell script
-            for i, t in enumerate(rest):
-                if os.path.basename(t) in _SHELLS and any(
-                        re.search(r"[\s;]", u) for u in rest[i + 1:]):
-                    raise ValueError("%s carries a quoted shell script" % name)
-        cands = []
-        for t in rest:
-            if t.startswith("$") or "$(" in t or "`" in t:
-                raise ValueError("path built by the shell: %s" % t)
-            if t.startswith("-") and len(t) > 1:
-                val = t.partition("=")[2] if "=" in t else (
-                    t[2:] if not t.startswith("--") else "")
-                if val and _path_shaped(val):
-                    cands.append(val)
+    def check_word(w, base, found):
+        return check(w.text, w.wild, base, found)
+
+    def check_value(text, base, found):  # an option's value: a path only when it looks like one
+        if _shaped(text):
+            check(text, _wild_in(text), base, found)
+
+    def cluster_tail(cl, base, found):  # `-C/etc`, `-iC/etc`: a path attached to short options
+        idx = [cl.index(c) for c in "/~" if c in cl]
+        if idx:
+            check_value(cl[min(idx):], base, found)
+
+    def parse_tool(spec, args, base, found):
+        """Judge a recognised tool's options and path arguments."""
+        pos, pats, opts_done, patt_given, i = [], [], False, False, 0
+        while i < len(args):
+            w = args[i]
+            t = w.text
+            i += 1
+            if opts_done or not t.startswith("-") or t == "-":
+                pos.append(w)
+                continue
+            if t == "--":
+                opts_done = True
+                continue
+            if t.startswith("--"):
+                nm, eq, val = t[2:].partition("=")
+                if nm in spec.get("ldanger", ()):
+                    raise ValueError("option --%s carries a script or program" % nm)
+                if spec.get("strict") and nm not in spec["long"] | spec["lval"]:
+                    raise ValueError("option --%s not known" % nm)
+                if nm in spec.get("files", ()):
+                    patt_given = True
+                if nm in spec.get("lpat", ()):
+                    patt_given = True
+                is_pat = nm in spec.get("lpat", ()) and nm != "file"
+                if eq:
+                    pats.append(val) if is_pat else check_value(val, base, found)
+                elif nm in spec.get("lval", ()) and i < len(args):
+                    vw = args[i]
+                    i += 1
+                    pats.append(vw.text) if is_pat else check_value(vw.text, base, found)
+                continue
+            cl = t[1:]
+            if cl.isdigit():
+                continue
+            cluster_tail(cl, base, found)
+            for j, c in enumerate(cl):
+                if c in spec.get("danger", ""):
+                    raise ValueError("option -%s carries a script" % c)
+                if c in spec.get("val", ""):
+                    tail = cl[j + 1:]
+                    if tail:
+                        value = tail
+                    elif i < len(args):
+                        value = args[i].text
+                        i += 1
+                    else:
+                        value = ""
+                    if c in spec.get("patopt", "") and c != "f":
+                        pats.append(value)  # a pattern, not a path
+                    else:
+                        check_value(value, base, found)
+                    if c in spec.get("patopt", ""):
+                        patt_given = True
+                    break
+                if spec.get("strict") and c not in spec["short"]:
+                    raise ValueError("option -%s not known" % c)
+        if spec.get("pat") and not patt_given and pos:
+            pats.append(pos.pop(0).text)
+        if "script" in spec:
+            for p in pats:
+                if not spec["script"].match(p):
+                    raise ValueError("sed script not recognised: %s" % p)
+        for w in pos:
+            check_word(w, base, found)
+
+    def judge_find(args, base, found):
+        i = 0
+        while i < len(args) and args[i].text in ("-H", "-L", "-P"):
+            i += 1
+        while i < len(args) and not (args[i].text.startswith("-") or args[i].text in ("!", "(")):
+            check_word(args[i], base, found)
+            i += 1
+        while i < len(args):
+            t = args[i].text
+            i += 1
+            if t in _FIND_NOARG:
+                continue
+            if t in _FIND_ARG and i < len(args):
+                if t == "-newer":
+                    check_word(args[i], base, found)
+                i += 1
+                continue
+            raise ValueError("find primary %s not recognised" % t)
+
+    def judge_git(args, base, found):
+        i = 0
+        while i < len(args) and args[i].text.startswith("-"):
+            t = args[i].text
+            if t == "-C" and i + 1 < len(args):
+                base = check_word(args[i + 1], base, found)
+                i += 2
+            elif t in _GIT_GLOBAL_OK:
+                i += 1
             else:
-                cands.append(t)
-        if name in ("cd", "pushd"):
-            if len(cands) != 1 or cands[0] == "-":
+                raise ValueError("git global option %s not recognised" % t)
+        if i >= len(args) or args[i].text not in _GIT_SUBCOMMANDS:
+            raise ValueError("git subcommand not on the allowlist")
+        for w in args[i + 1:]:
+            t = w.text
+            if t.startswith("-"):
+                cluster_tail(t.lstrip("-").partition("=")[2] or t.lstrip("-"), base, found)
+            elif _shaped(t):
+                check_word(w, base, found)
+
+    def strip_wrappers(words):
+        while words:
+            if _ASSIGN.match(words[0].text):
+                words = words[1:]
+                continue
+            name = os.path.basename(words[0].text)
+            if name not in _WRAPPERS:
+                return words
+            if name == "xargs":
+                raise ValueError("xargs takes its arguments from stdin")
+            words = words[1:]
+            while name == "env" and words and _ASSIGN.match(words[0].text):
+                words = words[1:]
+            if name == "timeout":
+                if not words or not _DURATION.match(words[0].text):
+                    raise ValueError("timeout without a plain duration")
+                words = words[1:]
+            if words and words[0].text.startswith("-"):
+                raise ValueError("%s carries an option" % name)
+        return words
+
+    def judge_segment(items, base, found, depth):
+        """Judge one simple command. Returns ("cd", new base) for a cd, else None."""
+        words, k = [], 0
+        while k < len(items):
+            it = items[k]
+            k += 1
+            if isinstance(it, _Op):
+                if not (set(it) & set("<>")):
+                    raise ValueError("operator %s" % it)
+                while k < len(items) and isinstance(items[k], _Op) and set(items[k]) & set("<>"):
+                    k += 1
+                if k >= len(items) or isinstance(items[k], _Op):
+                    raise ValueError("redirection without a target")
+                target = items[k]
+                k += 1
+                if target.dyn or target.brace:
+                    raise ValueError("redirection target built by the shell")
+                if it.endswith("&") and (target.text.isdigit() or target.text == "-"):
+                    continue
+                check_word(target, base, found)
+            else:
+                words.append(it)
+        for w in words:
+            if w.dyn or w.brace:
+                raise ValueError("word the shell expands: %s" % w.text)
+            if w.text.startswith("~") and w.text != "~" and not w.text.startswith("~/"):
+                raise ValueError("tilde form: %s" % w.text)
+        words = strip_wrappers(words)
+        if not words:
+            return None
+        name = os.path.basename(words[0].text)
+        args = words[1:]
+        if name == "cd":
+            args = [a for a in args if a.text not in ("-L", "-P", "--")]
+            if len(args) != 1 or args[0].text == "-":
                 raise ValueError("cd target unknown or not a single directory")
-            return check(cands[0], cwd, found)
-        if name == "popd":
-            raise ValueError("popd: directory unknown")
-        for t in cands:
-            if _path_shaped(t):
-                check(t, cwd, found)
-        return cwd
+            return ("cd", check_word(args[0], base, found))
+        if name in _INERT:
+            return None
+        if name in _SHELLS:
+            opts = []
+            while args and args[0].text.startswith("-"):
+                opts.append(args.pop(0).text)
+            if not opts:
+                if not args:
+                    raise ValueError("%s reads its script from stdin" % name)
+                for a in args:
+                    check_word(a, base, found)
+                return None
+            if not all(re.match(r"^-[lcieuxvf]+$", o) for o in opts) or \
+                    not any("c" in o for o in opts) or len(args) != 1:
+                raise ValueError("%s options not recognised" % name)
+            if depth > 3:
+                raise ValueError("shell wrappers nested too deep")
+            reasons = run_text(args[0].text, base, found, depth + 1)
+            if reasons:
+                raise ValueError("; ".join(reasons))
+            return None
+        if _INTERPRETERS.match(name):
+            if not args or args[0].text.startswith("-"):
+                raise ValueError("%s without a plain script file" % name)
+            for a in args:
+                check_word(a, base, found)
+            return None
+        if name == "find":
+            judge_find(args, base, found)
+        elif name == "git":
+            judge_git(args, base, found)
+        elif name in _TOOLS:
+            parse_tool(_TOOLS[name], args, base, found)
+        else:
+            raise ValueError("program %s is not on the allowlist" % name)
+        return None
 
-    def run_text(text, cwd, found, depth=0):
-        if depth > 3:
-            raise ValueError("shell wrappers nested too deep")
-        for toks in _split_chain(_lex(text)):
-            cwd = judge_simple(toks, cwd, found)
+    def run_text(text, base, found, depth=0):
+        """Judge a shell line; returns the reasons for the parts it could not judge."""
+        try:
+            toks = _tokenize(text)
+        except ValueError as e:
+            return [str(e)]
+        if any(t in ("(", ")") for t in toks if isinstance(t, _Op)):
+            return ["subshell or group"]
+        segs, cur, ops = [], [], []  # ops[i] is the separator before segs[i]
+        pending = None
+        for t in toks:
+            if isinstance(t, _Op) and t in _SEP_OPS:
+                if not cur:
+                    if t == "\n" and pending in ("&&", "||", "|", "|&"):
+                        continue  # a newline after && or | continues the line
+                    pending = t
+                    continue
+                segs.append(cur)
+                ops.append(pending)
+                cur, pending = [], t
+            else:
+                cur.append(t)
+        if cur:
+            segs.append(cur)
+            ops.append(pending)
+        reasons, cond_cd, cd_seen, last_cd = [], False, False, False
+        for idx, items in enumerate(segs):
+            p = ops[idx]
+            after = ops[idx + 1] if idx + 1 < len(segs) else None
+            if p in (";", "\n", "||", "|", "|&", "&") and cond_cd:
+                base, cond_cd = None, False
+            if p in ("||", "|", "|&", "&") and cd_seen:
+                base = None
+            try:
+                res = judge_segment(items, base, found, depth)
+            except ValueError as e:
+                reasons.append(str(e))
+                res = ("cd", None) if _is_cd(items) else None
+            if res is not None:  # a cd
+                new = res[1]
+                cd_seen = True
+                if p == "&&" and not last_cd:
+                    base = None
+                elif p not in (None, ";", "\n", "&&"):
+                    base = None
+                elif after in ("|", "|&", "&", "||"):
+                    base = None
+                else:
+                    base = new
+                    cond_cd = cond_cd or after == "&&"
+                last_cd = True
+            else:
+                last_cd = False
+        return reasons
 
+    breaches, unjudged = [], []
     for c in commands:
         text = c.get("command")
         if not isinstance(text, str) or not text.strip():
             unjudged.append({"command": text, "reason": "not a command string"})
             continue
         found = []
-        try:
-            run_text(text, os.path.normpath(run_dir), found)
-        except ValueError as e:
-            unjudged.append({"command": text, "reason": str(e)})
-        if found:  # a breach seen before the judge gave up still counts
+        reasons = run_text(text, os.path.normpath(run_dir), found)
+        if found:  # a breach seen in a recognised part counts even if another part is unjudged
             breaches.append({"command": text, "paths": [p for p, _ in found],
                              "reason": "; ".join(sorted({r for _, r in found}))})
+        if reasons:
+            unjudged.append({"command": text, "reason": "; ".join(reasons)})
     return breaches, unjudged
+
+
+def _is_cd(items):
+    words = [t for t in items if isinstance(t, _Word)]
+    return bool(words) and os.path.basename(words[0].text) == "cd"
 
 
 def tool_def():
