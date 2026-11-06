@@ -73,14 +73,32 @@ The result is one JSON object:
 | `message`, `report` | Codex's final message, and the parsed report when one was asked for. |
 | `observed.commands` | Every shell command Codex ran, with its exit code. |
 | `observed.files_changed` | Files that differ in a git snapshot taken before and after the run. Codex edits through shell commands, which emit no file-change event, so the snapshot is the evidence. Outside a git repo this is `null` (unknown), never `[]`. |
-| `observed.scope_breach` | One entry per observed command that names a path outside the roots, or under `~/.codex`, `~/.claude/plugins` or `~/.claude/skills` (reason `agent instruction cache`, flagged even inside a root). The roots are the working directory, the worktree's top when `worktree: true`, and `allowed_roots`. Each entry has `command`, `paths` and `reason`. The judge calls a command clean only when it recognises the whole command: a program on a short allowlist (`cat`, `head`, `tail`, `ls`, `wc`, `rg`, `grep`, `sed` with a plain script, `find` with plain primaries, read-only `git` subcommands, and a few more), `bash -c '<one literal script>'`, and `env`, `sudo`, `time`, `timeout`, `nohup`, `command`, `exec` without options. Chains (newline, `&&`, `\|\|`, `;`, `\|`) are split by its own tokenizer, and `cd` moves the base only when it runs for certain before the next command. A glob is judged by its literal prefix. `[]` means every command was recognised and stayed inside; `null` means the judge itself failed (see `observed.scope_error`). It flags and does not block: an enforced allowlist is planned for when a path argument can be told from a pattern reliably. |
-| `observed.scope_unjudged` | Commands the judge did not recognise in full, so unknown stays apart from clean: any other program, a wrapper carrying an option, `xargs`, an interpreter given an option or a script of its own (`python -c`, `node -p`, `awk`), a brace, `$`, backtick or odd `~` form, a glob before the last path part, a heredoc, a subshell, a `cd` whose effect is uncertain (in a pipeline, after `\|\|`, after a failed-able `&&`). A breach found in a recognised part of the same command is still reported in `scope_breach`. |
+| `observed.scope_breach` | One entry per observed command that names a path outside the roots, or under `~/.codex`, `~/.claude/plugins` or `~/.claude/skills` (reason `agent instruction cache`, flagged even inside a root). The roots are the working directory, the worktree's top when `worktree: true`, and `allowed_roots`. Each entry has `command`, `paths` and `reason`. Chains are split by the judge's own tokenizer. A glob is judged by its literal prefix. `[]` means every command was clean (see the table below); `null` means the judge itself failed (see `observed.scope_error`). It flags and does not block. |
+| `observed.scope_unjudged` | Commands the judge could not prove clean, so unknown stays apart from clean. Anything outside the clean shapes below lands here, and a breach found in a recognised part of the same command is still reported in `scope_breach`. |
 | `observed.scope_error` | The exception type when the judge crashed, else `null`. |
 | `mismatch` | With `report: "task"`: files Codex claimed but did not change, and files it changed but did not claim. |
 | `limited` | When Codex hit the ChatGPT usage limit: `until`, when Codex said it resets (local time, ISO 8601, or `null` when no time could be read), and `said`, its own words. `null` otherwise. |
 | `worktree` | The worktree's path, branch and base commit, when one was made. |
 | `run` | Exit code, sandbox, model, token usage and duration. `unparsed_lines` holds any Codex output line that was not a JSON event, so nothing is dropped unseen. |
 | `log_error` | Why the run could not be logged, or `null`. |
+
+**What `clean` means.** The judge calls a command clean only when it proved, from the text alone, that every file the command can touch is inside the roots. Anything it cannot prove is unjudged, and an extra unjudged is the price of never calling a command clean by mistake. These are the only shapes that can be clean:
+
+| Shape | Clean when |
+|---|---|
+| `cat`, `wc`, `ls`, `du`, `head`, `tail`, `sort`, `uniq`, `diff`, `cmp`, `basename`, `dirname`, `realpath`, `readlink` | every option is on that program's own list (no option that writes, runs a program or reads a file named by an option, such as `sort -o`, `--compress-program`, `diff --no-index`) and every path is inside |
+| `rg`, `grep`, `sed` | options on the list; `sed` with a plain `p`, `d`, `q`, `=` or `s///` script only |
+| `find` | plain primaries only (no `-exec`, `-delete`, `-fprint`) and every start path inside |
+| `git` | a read-only subcommand with listed options (`-C` path judged) |
+| `echo`, `printf`, `true`, `false`, `:`, `pwd`, `date`, `sleep`, `tr`, `whoami`, `hostname`, `id`, `uname` | only the formatting options each lists (`date` takes `-u`, `-R`, `-I` and a `+FORMAT`, not `-d`, `-f`, `-r` or a time to set); a redirection target is judged like a path |
+| `env`-free wrappers `sudo`, `time`, `timeout <duration>`, `nohup`, `command`, `exec`, `nice` | no option on the wrapper; the program inside is judged by its own row |
+| `bash -c '<script>'` (and `sh`, `zsh`...) | the one literal script is itself clean |
+| `cd <dir> && ...` | the cd is certain to have run for the commands in that chain; after the chain ends the directory is uncertain again, unless the cd went to where it already was |
+
+Never clean: an assignment (`A=1 cmd`), `env`, `export`, `set`, `unset`, `alias`, `source`, `.`, `eval`, `pushd`, `popd`, `shopt`, `umask` and the other builtins that change the shell, any `CDPATH` in the text, a `cd` that may have failed, an interpreter or a shell run on a script file (`python3 x.py`, `bash x.sh`), any other program, a brace, `$`, backtick or odd `~` form, a glob before the last path part, a heredoc, a subshell, and a command holding `\r` or another control character besides tab and newline. A tokenizer of its own is used, and `#` starts a comment only at the start of a word, where an empty quote already counts as a start.
+
+A lexical judge cannot see symlinks made after it ran, the agent's inherited environment (`CDPATH`, `PATH`, `GIT_*`, `POSIXLY_CORRECT`), startup files a login shell reads (`bash -l`), repository configuration, or what a program does on its own beyond its listed options. The judge is a visibility flag, not a boundary; an enforced allowlist is a separate piece of work.
+
 
 The usual patterns:
 

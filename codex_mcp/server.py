@@ -122,8 +122,27 @@ _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh"}
 _INTERPRETERS = re.compile(r"^(python[\d.]*|perl|ruby|node|nodejs|deno|php|lua|tclsh)$")
 # awk-like programs take program text, not a file, as their first argument: not on the allowlist
 _WRAPPERS = {"env", "sudo", "time", "timeout", "nohup", "nice", "command", "exec", "xargs"}
-_INERT = {"echo", "printf", "true", "false", "pwd", "date", "sleep", "tr", "whoami",
-          "hostname", "id", "uname", ":"}
+# Programs that touch no file of their own. Each lists every option it may carry and what
+# its positional words may be ("any", "none", "plus" = only a +FORMAT, "duration").
+_INERT = {
+    "echo": {"short": "neE", "pos": "any"}, "printf": {"short": "", "pos": "any"},
+    "true": {"short": "", "pos": "any"}, "false": {"short": "", "pos": "any"},
+    ":": {"short": "", "pos": "any"}, "pwd": {"short": "LP", "pos": "none"},
+    "date": {"short": "uRI", "long": {"utc", "universal", "rfc-email", "rfc-2822"},
+             "pos": "plus"},
+    "sleep": {"short": "", "pos": "duration"}, "tr": {"short": "cCdst", "pos": "any"},
+    "whoami": {"short": "", "pos": "none"}, "hostname": {"short": "", "pos": "none"},
+    "id": {"short": "ugGnrzZ", "pos": "any"},
+    "uname": {"short": "asnrvmpio", "pos": "none",
+              "long": {"all", "kernel-name", "nodename", "kernel-release", "kernel-version",
+                       "machine", "processor", "hardware-platform", "operating-system"}},
+}
+# Builtins and keywords that change the shell's state for what follows.
+_STATEFUL = {"export", "set", "unset", "alias", "unalias", "source", ".", "eval", "pushd",
+             "popd", "shopt", "umask", "declare", "typeset", "local", "readonly", "let",
+             "read", "trap", "builtin", "enable", "hash", "ulimit", "dirs", "shift",
+             "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for",
+             "case", "esac", "select", "function", "{", "}", "!"}
 _CACHE_DIRS = (".codex", os.path.join(".claude", "plugins"), os.path.join(".claude", "skills"))
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _DURATION = re.compile(r"^\d+(\.\d+)?[smhd]?$")
@@ -132,11 +151,61 @@ _SED_SCRIPT = re.compile(
     r"^\s*(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?!?)?[pdq=]\s*$"
     r"|^\s*s/[^/]*/[^/]*/[gpiI0-9]*\s*$")
 # Tools whose path arguments are all their positional words (after a pattern, if "pat").
+# "short"/"long" are the options without a value, "val"/"lval" the ones that take one;
+# "plain"/"lplain" are the value options whose value is never a path. Anything not listed
+# makes the command unjudged (a program that can write, run another program or read a
+# file named by an option is left off on purpose).
+def _opts(short="", val="", long=(), lval=(), **more):
+    spec = {"strict": True, "short": short + val, "val": val, "long": set(long),
+            "lval": set(lval), "plain": val, "lplain": set(lval)}
+    spec.update(more)
+    return spec
+
+
 _TOOLS = {
-    "cat": {}, "tac": {}, "nl": {}, "wc": {}, "ls": {}, "stat": {}, "file": {}, "du": {},
-    "diff": {}, "cmp": {}, "sort": {}, "uniq": {}, "basename": {}, "dirname": {},
-    "realpath": {}, "readlink": {},
-    "head": {"val": "nc"}, "tail": {"val": "nc"},
+    "cat": _opts("AbeEnstTuv", long=("show-all", "number-nonblank", "show-ends", "number",
+                                    "squeeze-blank", "show-tabs", "show-nonprinting")),
+    "wc": _opts("clmwL", long=("bytes", "chars", "lines", "words", "max-line-length")),
+    "ls": _opts("aAbcCdFghHiklLmnNopqQrRsStuUvxX1", val="IwT",
+                long=("all", "almost-all", "classify", "directory", "human-readable", "inode",
+                      "dereference", "long", "reverse", "recursive", "size", "literal",
+                      "numeric-uid-gid", "color", "group-directories-first"),
+                lval=("sort", "time", "width", "format", "time-style", "block-size", "hide",
+                      "ignore", "tabsize", "quoting-style")),
+    "du": _opts("abchHkLmsSxP0", val="dB",
+                long=("all", "apparent-size", "bytes", "total", "human-readable", "summarize",
+                      "separate-dirs", "one-file-system", "dereference", "si"),
+                lval=("max-depth", "block-size")),
+    "diff": _opts("qsuiwbBEZNracpdy", val="UC",
+                  long=("brief", "report-identical-files", "unified", "context", "ignore-case",
+                        "ignore-all-space", "ignore-space-change", "ignore-blank-lines",
+                        "recursive", "new-file", "text", "show-c-function", "minimal",
+                        "side-by-side", "ignore-trailing-space", "strip-trailing-cr")),
+    "cmp": _opts("bls", val="in", long=("print-bytes", "verbose", "silent", "quiet"),
+                 lval=("ignore-initial", "bytes")),
+    "sort": _opts("bcCdfghiMmnrRsuVz", val="ktS",
+                  long=("reverse", "numeric-sort", "unique", "ignore-case", "version-sort",
+                        "stable", "human-numeric-sort", "ignore-leading-blanks",
+                        "dictionary-order", "ignore-nonprinting", "general-numeric-sort",
+                        "month-sort", "check", "merge", "zero-terminated"),
+                  lval=("key", "field-separator", "buffer-size")),
+    "uniq": _opts("cdDiuz", val="fsw",
+                  long=("count", "repeated", "all-repeated", "ignore-case", "unique",
+                        "zero-terminated"),
+                  lval=("skip-fields", "skip-chars", "check-chars")),
+    "basename": _opts("az", val="s", long=("multiple", "zero"), lval=("suffix",)),
+    "dirname": _opts("z", long=("zero",)),
+    "realpath": _opts("esmLP", long=("canonicalize-existing", "canonicalize-missing",
+                                     "no-symlinks", "logical", "physical", "quiet", "strip",
+                                     "zero")),
+    "readlink": _opts("fenmqsvz", long=("canonicalize", "canonicalize-existing",
+                                        "canonicalize-missing", "no-newline", "quiet",
+                                        "silent", "verbose", "zero")),
+    "head": _opts("qvz", val="nc", long=("quiet", "silent", "verbose", "zero-terminated"),
+                  lval=("lines", "bytes")),
+    "tail": _opts("qvzfF", val="ncs",
+                  long=("quiet", "silent", "verbose", "zero-terminated", "follow", "retry"),
+                  lval=("lines", "bytes", "sleep-interval", "pid", "max-unchanged-stats")),
     "rg": {
         "pat": True, "strict": True, "patopt": "ef", "files": {"files", "type-list"},
         "short": "nNiSsvwxFlcLHhuUzaIoqpP", "val": "egtTABCmjMErfd",
@@ -185,10 +254,11 @@ _GIT_GLOBAL_OK = {"--no-pager", "-P", "--no-optional-locks"}
 
 class _Word(object):
     """One shell word: its text after quote removal, and what the shell would still expand."""
-    __slots__ = ("text", "dyn", "wild", "brace")
+    __slots__ = ("text", "dyn", "wild", "brace", "started")
 
     def __init__(self):
         self.text, self.dyn, self.wild, self.brace = "", False, [], False
+        self.started = False  # a quote or backslash began the word, even if it is still empty
 
 
 class _Op(str):
@@ -202,7 +272,7 @@ def _tokenize(text):
     toks, cur, i, n = [], None, 0, len(text)
     while i < n:
         c = text[i]
-        if c in " \t\r" or c == "\n" or c in ";&|<>()":
+        if c in " \t\n;&|<>()":  # not \r: bash keeps it inside a word
             if cur is not None:
                 toks.append(cur)
                 cur = None
@@ -227,6 +297,8 @@ def _tokenize(text):
             continue
         if cur is None:
             cur = _Word()
+        if c in "\\'\"":
+            cur.started = True
         if c == "\\":
             if i + 1 >= n:
                 raise ValueError("trailing backslash")
@@ -258,7 +330,7 @@ def _tokenize(text):
                 cur.text += ch
                 i += 1
         else:
-            if c == "#" and cur.text == "" and not cur.dyn:
+            if c == "#" and cur.text == "" and not cur.started and not cur.dyn:
                 while i < n and text[i] != "\n":
                     i += 1
                 cur = None
@@ -274,6 +346,20 @@ def _tokenize(text):
     if cur is not None:
         toks.append(cur)
     return toks
+
+
+_GIT_OPTS = _opts(
+    "pusqvwazrhHiIEFlLcnbRMB", val="nSGeLmU",
+    long=("oneline", "stat", "name-only", "name-status", "shortstat", "numstat", "summary",
+          "patch", "no-patch", "graph", "decorate", "all", "abbrev-commit", "no-color",
+          "cached", "staged", "porcelain", "short", "branch", "long", "verbose", "quiet",
+          "count", "name", "line-number", "files-with-matches", "ignore-case",
+          "word-regexp", "fixed-strings", "extended-regexp", "show-toplevel",
+          "is-inside-work-tree", "abbrev-ref", "reverse", "first-parent", "merges",
+          "no-merges", "tags", "always", "no-abbrev", "untracked-files", "ignored",
+          "unified", "context", "pretty", "format", "abbrev", "oneline", "stdin"),
+    lval=("max-count", "skip", "author", "since", "until", "grep", "diff-filter", "date",
+          "committer", "after", "before"))
 
 
 def _under(path, root):
@@ -349,7 +435,7 @@ def judge_scope(commands, run_dir, extra_roots):
         if idx:
             check_value(cl[min(idx):], base, found)
 
-    def parse_tool(spec, args, base, found):
+    def parse_tool(spec, args, base, found, positional="all"):
         """Judge a recognised tool's options and path arguments."""
         pos, pats, opts_done, patt_given, i = [], [], False, False, 0
         while i < len(args):
@@ -366,19 +452,25 @@ def judge_scope(commands, run_dir, extra_roots):
                 nm, eq, val = t[2:].partition("=")
                 if nm in spec.get("ldanger", ()):
                     raise ValueError("option --%s carries a script or program" % nm)
-                if spec.get("strict") and nm not in spec["long"] | spec["lval"]:
+                if nm not in spec["long"] | spec["lval"]:
                     raise ValueError("option --%s not known" % nm)
                 if nm in spec.get("files", ()):
                     patt_given = True
                 if nm in spec.get("lpat", ()):
                     patt_given = True
                 is_pat = nm in spec.get("lpat", ()) and nm != "file"
+                plain = nm in spec.get("lplain", ())
                 if eq:
-                    pats.append(val) if is_pat else check_value(val, base, found)
+                    value = val
                 elif nm in spec.get("lval", ()) and i < len(args):
-                    vw = args[i]
+                    value = args[i].text
                     i += 1
-                    pats.append(vw.text) if is_pat else check_value(vw.text, base, found)
+                else:
+                    continue
+                if is_pat:
+                    pats.append(value)
+                elif not plain:
+                    check_value(value, base, found)
                 continue
             cl = t[1:]
             if cl.isdigit():
@@ -398,12 +490,14 @@ def judge_scope(commands, run_dir, extra_roots):
                         value = ""
                     if c in spec.get("patopt", "") and c != "f":
                         pats.append(value)  # a pattern, not a path
+                    elif c in spec.get("plain", ""):
+                        pass
                     else:
                         check_value(value, base, found)
                     if c in spec.get("patopt", ""):
                         patt_given = True
                     break
-                if spec.get("strict") and c not in spec["short"]:
+                if c not in spec["short"]:
                     raise ValueError("option -%s not known" % c)
         if spec.get("pat") and not patt_given and pos:
             pats.append(pos.pop(0).text)
@@ -412,7 +506,8 @@ def judge_scope(commands, run_dir, extra_roots):
                 if not spec["script"].match(p):
                     raise ValueError("sed script not recognised: %s" % p)
         for w in pos:
-            check_word(w, base, found)
+            if positional == "all" or _shaped(w.text):  # git: a revision is not a path
+                check_word(w, base, found)
 
     def judge_find(args, base, found):
         i = 0
@@ -446,16 +541,15 @@ def judge_scope(commands, run_dir, extra_roots):
                 raise ValueError("git global option %s not recognised" % t)
         if i >= len(args) or args[i].text not in _GIT_SUBCOMMANDS:
             raise ValueError("git subcommand not on the allowlist")
-        for w in args[i + 1:]:
-            t = w.text
-            if t.startswith("-"):
-                cluster_tail(t.lstrip("-").partition("=")[2] or t.lstrip("-"), base, found)
-            elif _shaped(t):
-                check_word(w, base, found)
+        parse_tool(_GIT_OPTS, args[i + 1:], base, found, positional="shaped")
 
-    def strip_wrappers(words):
+    def strip_wrappers(words, notes):
+        """Drop leading assignments and wrappers. An assignment or `env` changes what the
+        program reads in ways a lexical judge cannot follow, so it is noted: the command
+        is still checked for paths, but is never clean."""
         while words:
             if _ASSIGN.match(words[0].text):
+                notes.append("assignment %s" % words[0].text.partition("=")[0])
                 words = words[1:]
                 continue
             name = os.path.basename(words[0].text)
@@ -463,6 +557,8 @@ def judge_scope(commands, run_dir, extra_roots):
                 return words
             if name == "xargs":
                 raise ValueError("xargs takes its arguments from stdin")
+            if name == "env":
+                notes.append("env changes the environment")
             words = words[1:]
             while name == "env" and words and _ASSIGN.match(words[0].text):
                 words = words[1:]
@@ -476,6 +572,32 @@ def judge_scope(commands, run_dir, extra_roots):
 
     def judge_segment(items, base, found, depth):
         """Judge one simple command. Returns ("cd", new base) for a cd, else None."""
+        notes = []
+        res = segment(items, base, found, depth, notes)
+        if notes:
+            raise ValueError("; ".join(notes))
+        return res
+
+    def inert(name, args):
+        spec = _INERT[name]
+        done = False
+        for w in args:
+            t = w.text
+            if not done and t == "--":
+                done = True
+            elif not done and t.startswith("--") and t != "--":
+                if t[2:] not in spec.get("long", ()):
+                    raise ValueError("%s option %s not known" % (name, t))
+            elif not done and t.startswith("-") and t != "-":
+                if not all(c in spec["short"] for c in t[1:]):
+                    raise ValueError("%s option %s not known" % (name, t))
+            else:
+                pos = spec["pos"]
+                if pos == "none" or (pos == "plus" and not t.startswith("+")) or \
+                        (pos == "duration" and not _DURATION.match(t)):
+                    raise ValueError("%s argument %s not known" % (name, t))
+
+    def segment(items, base, found, depth, notes):
         words, k = [], 0
         while k < len(items):
             it = items[k]
@@ -501,10 +623,12 @@ def judge_scope(commands, run_dir, extra_roots):
                 raise ValueError("word the shell expands: %s" % w.text)
             if w.text.startswith("~") and w.text != "~" and not w.text.startswith("~/"):
                 raise ValueError("tilde form: %s" % w.text)
-        words = strip_wrappers(words)
+        words = strip_wrappers(words, notes)
         if not words:
             return None
         name = os.path.basename(words[0].text)
+        if name in _STATEFUL:
+            raise ValueError("%s changes the shell's state" % name)
         args = words[1:]
         if name == "cd":
             args = [a for a in args if a.text not in ("-L", "-P", "--")]
@@ -512,17 +636,16 @@ def judge_scope(commands, run_dir, extra_roots):
                 raise ValueError("cd target unknown or not a single directory")
             return ("cd", check_word(args[0], base, found))
         if name in _INERT:
+            inert(name, args)
             return None
         if name in _SHELLS:
             opts = []
             while args and args[0].text.startswith("-"):
                 opts.append(args.pop(0).text)
             if not opts:
-                if not args:
-                    raise ValueError("%s reads its script from stdin" % name)
                 for a in args:
                     check_word(a, base, found)
-                return None
+                raise ValueError("%s runs a script file or stdin we cannot read" % name)
             if not all(re.match(r"^-[lcieuxvf]+$", o) for o in opts) or \
                     not any("c" in o for o in opts) or len(args) != 1:
                 raise ValueError("%s options not recognised" % name)
@@ -533,11 +656,10 @@ def judge_scope(commands, run_dir, extra_roots):
                 raise ValueError("; ".join(reasons))
             return None
         if _INTERPRETERS.match(name):
-            if not args or args[0].text.startswith("-"):
-                raise ValueError("%s without a plain script file" % name)
             for a in args:
-                check_word(a, base, found)
-            return None
+                if not a.text.startswith("-"):
+                    check_word(a, base, found)
+            raise ValueError("%s runs a program we cannot read" % name)
         if name == "find":
             judge_find(args, base, found)
         elif name == "git":
@@ -550,6 +672,8 @@ def judge_scope(commands, run_dir, extra_roots):
 
     def run_text(text, base, found, depth=0):
         """Judge a shell line; returns the reasons for the parts it could not judge."""
+        if any((ord(ch) < 32 and ch not in "\t\n") or ord(ch) == 127 for ch in text):
+            return ["control character"]  # bash and this tokenizer may split the line apart
         try:
             toks = _tokenize(text)
         except ValueError as e:
@@ -573,14 +697,20 @@ def judge_scope(commands, run_dir, extra_roots):
         if cur:
             segs.append(cur)
             ops.append(pending)
-        reasons, cond_cd, cd_seen, last_cd = [], False, False, False
+        reasons = ["CDPATH changes where a cd goes"] if "CDPATH" in text else []
+        cond_cd, cd_seen, last_cd = False, False, False
+
+        def lose(why):
+            reasons.append(why)
+            return None
+
         for idx, items in enumerate(segs):
             p = ops[idx]
             after = ops[idx + 1] if idx + 1 < len(segs) else None
-            if p in (";", "\n", "||", "|", "|&", "&") and cond_cd:
-                base, cond_cd = None, False
-            if p in ("||", "|", "|&", "&") and cd_seen:
-                base = None
+            if base is not None and cond_cd and p in (";", "\n", "||", "|", "|&", "&"):
+                base, cond_cd = lose("directory uncertain: the cd may have failed"), False
+            if base is not None and p in ("||", "&") and cd_seen:
+                base = lose("directory uncertain after a cd and %s" % p)
             try:
                 res = judge_segment(items, base, found, depth)
             except ValueError as e:
@@ -589,15 +719,18 @@ def judge_scope(commands, run_dir, extra_roots):
             if res is not None:  # a cd
                 new = res[1]
                 cd_seen = True
-                if p == "&&" and not last_cd:
+                if base is None or new is None:
                     base = None
-                elif p not in (None, ";", "\n", "&&"):
-                    base = None
-                elif after in ("|", "|&", "&", "||"):
-                    base = None
+                elif p == "&&" and not last_cd:
+                    base = lose("directory uncertain: a cd after a command that may fail")
+                elif p not in (None, ";", "\n", "&&") or after in ("|", "|&", "&", "||"):
+                    base = lose("directory uncertain: a cd in a pipeline or condition")
+                elif after == "&&":
+                    base, cond_cd = new, True
+                elif new == base:
+                    pass
                 else:
-                    base = new
-                    cond_cd = cond_cd or after == "&&"
+                    base = lose("directory uncertain: the cd may have failed")
                 last_cd = True
             else:
                 last_cd = False

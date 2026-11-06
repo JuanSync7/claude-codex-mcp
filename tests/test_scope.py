@@ -120,7 +120,7 @@ class ScopeTest(unittest.TestCase):
                      "nohup cat /outside/s", "FOO=1 command cat /outside/s",
                      "time exec cat /outside/s"):
             self.assertEqual(len(self.judge([line])[0]), 1, line)
-        self.assertEqual(self.judge(["env A=1 timeout 5 rg -n foo ."]), ([], []))
+        self.assertEqual(self.judge(["timeout 5 rg -n foo ."]), ([], []))
 
     def test_wrapper_with_an_option_or_stdin_arguments_is_unjudged(self):
         for line in ("env -C/etc cat passwd", "env -iC/etc cat passwd",
@@ -136,7 +136,7 @@ class ScopeTest(unittest.TestCase):
                      "find . -exec cat /etc/passwd ;", "git -c core.pager=x log"):
             breach, unjudged = self.judge([line])
             self.assertEqual((breach, len(unjudged)), ([], 1), line)
-        self.assertEqual(self.judge(["python3 tools/x.py a b"]), ([], []))
+        self.assertEqual(len(self.judge(["python3 tools/x.py a b"])[1]), 1)  # script unreadable
         self.assertEqual(len(self.judge(["python3 /outside/x.py"])[0]), 1)
 
     def test_allowlisted_tools_are_judged(self):
@@ -155,7 +155,7 @@ class ScopeTest(unittest.TestCase):
                      "ls & cd sub ; cat ../etc/passwd"):
             breach, unjudged = self.judge([line])
             self.assertEqual((breach, len(unjudged)), ([], 1), line)
-        self.assertEqual(self.judge(["cd sub ; cat ../a", "cd sub\ncat ../a"]), ([], []))
+        self.assertEqual(len(self.judge(["cd sub ; cat ../a", "cd sub\ncat ../a"])[1]), 2)
 
     def test_breach_in_a_recognised_part_survives_an_unjudged_part(self):
         breach, unjudged = self.judge(["cat /etc/hosts ; make all"])
@@ -213,6 +213,78 @@ class ScopeTest(unittest.TestCase):
     def test_a_nul_in_a_command_is_unjudged_not_a_crash(self):
         breach, unjudged = self.judge(["cat /outside/a\x00b"])
         self.assertEqual(len(breach) + len(unjudged), 1)
+
+    # --- round 3: clean means every file the command can touch is proved inside ------
+
+    def unjudged(self, *lines, **kw):
+        for line in lines:
+            breach, unjudged = self.judge([line], **kw)
+            self.assertEqual((breach, len(unjudged)), ([], 1), line)
+
+    def test_an_empty_quote_starts_a_word_so_hash_is_not_a_comment(self):  # STOP 1
+        self.assertEqual(len(self.judge(["echo ''#; cat /etc/passwd"], run_dir=HERE)[0]), 1)
+        self.assertEqual(len(self.judge(['echo ""#; cat /etc/passwd'], run_dir=HERE)[0]), 1)
+        self.assertEqual(len(self.judge(["echo \\#; cat /etc/passwd"], run_dir=HERE)[0]), 1)
+        self.assertEqual(self.judge(["ls . # cat /etc/passwd"]), ([], []))
+
+    def test_a_cd_that_may_have_failed_does_not_move_the_base(self):  # STOP 2
+        line = "cd tests/__missing_scope_probe__; cat ../../etc/passwd"
+        breach, unjudged = self.judge([line], run_dir=HERE)
+        self.assertEqual(len(unjudged), 1)
+        self.unjudged("cd sub; ls", "cd sub && ls; ls", "cd sub && ls\nls")
+        self.assertEqual(self.judge(["cd sub && ls", "cd /x/wt; ls"]), ([], []))
+
+    def test_inert_programs_take_only_listed_options(self):  # STOP 3
+        self.unjudged("date -f /etc/passwd", "date --file=/etc/passwd", "date -r /etc/hosts",
+                      "date -d 'yesterday'", "echo -z x", "sleep infinity", "pwd /etc",
+                      "uname -x", "hostname -F /etc/passwd", "printf -v x a", "true -x")
+        self.assertEqual(self.judge(["date", "date -u +%Y", "echo -n hi", "sleep 5", "pwd",
+                                     "uname -a", "printf '%s' a", "id -un", "true"]),
+                         ([], []))
+
+    def test_an_assignment_or_environment_change_is_never_clean(self):  # STOP 4, class (a)
+        self.unjudged("RIPGREP_CONFIG_PATH=/etc/passwd rg foo .", "CDPATH=/ cd etc && cat passwd",
+                      "A=1", "env A=1 rg foo .", "env rg foo .", "export A=1; ls",
+                      "set -e; ls", "unset A; ls", "alias ls=cat; ls", "source x.sh",
+                      ". ./x.sh", "eval 'ls'", "pushd /etc; ls", "popd; ls", "shopt -s x; ls",
+                      "umask 0; ls", "if true; then ls; fi", "ls; CDPATH=/etc; cd x && ls",
+                      "bash -c 'A=1; ls'", "timeout 5 export A=1", "ls $CDPATH")
+        breach, _ = self.judge(["FOO=1 command cat /outside/s"])
+        self.assertEqual(len(breach), 1)  # still checked for paths
+
+    def test_cdpath_anywhere_makes_a_cd_unjudged(self):
+        self.unjudged("echo CDPATH; cd sub && ls", "bash -c 'cd sub && ls' CDPATH")
+
+    def test_scripts_run_as_programs_are_always_unjudged(self):  # STOP 5, class (c)
+        self.unjudged("python3 test_scope.py", "python3 -I tests/x.py", "bash tests/x.sh",
+                      "sh ./x.sh", "node x.js", "perl x.pl", "bash")
+        self.unjudged("python3 test_scope.py", run_dir=HERE)
+        breach, unjudged = self.judge(["python3 /outside/x.py"])
+        self.assertEqual((len(breach), len(unjudged)), (1, 1))
+
+    def test_every_clean_capable_tool_has_an_option_allowlist(self):  # class (b)
+        self.unjudged("sort --compress-program=/bin/sh a", "sort -o /outside/f a",
+                      "sort --output=/tmp/x a", "sort -T /tmp a", "diff --no-index a b",
+                      "diff -x pat a b", "cmp --foo a b", "uniq -X a", "wc --files0-from=a",
+                      "cat --bogus a", "ls --bogus", "du -X f", "head --bogus a",
+                      "tail --follow-all a", "git log --output=x", "git grep -O",
+                      "git diff --no-index a b", "git blame --contents f",
+                      "realpath --relative-to=/etc a", "readlink --bogus a",
+                      "sort --compress-prog=x a", "rg --pre cat foo", "grep --bogus x")
+        self.assertEqual(self.judge(["sort -u -k2 a", "cat -n a b", "wc -l a", "ls -la",
+                                     "head -n 5 a", "tail -5 a", "diff -u a b", "cmp a b",
+                                     "uniq -c a", "git log --oneline -n 3 -- a",
+                                     "git diff --stat HEAD~1", "git status --short",
+                                     "git grep -n foo -- a"]), ([], []))
+
+    def test_a_carriage_return_or_control_character_is_unjudged(self):  # class (d)
+        self.unjudged("echo a\r; cat /etc/passwd", "ls\r/etc", "ls\x0b/etc", "ls\x1b[0m",
+                      "ls\x7f", "bash -c 'ls\rcat /etc/passwd'")
+        self.assertEqual(self.judge(["ls\t.\nls ."]), ([], []))
+
+    def test_a_hash_inside_a_word_is_not_a_comment(self):
+        self.assertEqual(len(self.judge(["ls a#b; cat /etc/passwd"])[0]), 1)
+        self.assertEqual(len(self.judge(["ls ${x}#; cat /etc/passwd"])[0]), 1)
 
 
 if __name__ == "__main__":
