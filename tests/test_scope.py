@@ -75,11 +75,85 @@ class ScopeTest(unittest.TestCase):
         breach, _ = self.judge(["ls . && cat /etc/hosts | head -1"])
         self.assertEqual(breach[0]["paths"], ["/etc/hosts"])
 
-    def test_pattern_with_regex_characters_is_not_a_path(self):
-        self.assertEqual(self.judge(["rg '/(a|b)/' ."]), ([], []))
+    def test_regex_like_token_that_starts_as_a_path_is_unjudged_not_clean(self):
+        breach, unjudged = self.judge(["rg '/(a|b)/' ."])
+        self.assertEqual((breach, len(unjudged)), ([], 1))
+
+    def test_pattern_not_path_shaped_is_ignored(self):
+        self.assertEqual(self.judge(["rg '(a|b)+ x' ."]), ([], []))
 
     def test_zero_commands_give_two_empty_lists(self):
         self.assertEqual(self.judge([]), ([], []))
+
+    # --- class A: a token the judge cannot classify is never clean -------------------
+
+    def test_quoted_path_with_a_space_is_judged(self):
+        self.assertEqual(len(self.judge(['cat "/outside/a b"'])[0]), 1)
+        self.assertEqual(len(self.judge(['cat "/x/wt/a b"'])[0]), 0)
+
+    def test_glob_and_brace_paths_are_judged_by_their_literal_prefix(self):
+        for line in ("ls /work/*", "ls /etc/{a,b}", "ls /vols/x?", "ls /x/wt*"):
+            self.assertEqual(len(self.judge([line])[0]), 1, line)
+        self.assertEqual(self.judge(["ls /x/wt/*.py", "ls /x/wt/{a,b}"]), ([], []))
+        self.assertEqual(len(self.judge(["ls /x/wt/{..,a}"])[1]), 1)
+
+    def test_attached_and_separate_option_paths_are_judged(self):
+        self.assertEqual(len(self.judge(["make -C/outside"])[0]), 1)
+        self.assertEqual(len(self.judge(["rg --include-dir /outside foo"])[0]), 1)
+        self.assertEqual(len(self.judge(["rg --path=/outside foo"])[0]), 1)
+
+    def test_interpreter_script_arguments_are_unjudged(self):
+        for line in ("python3 -c 'open(\"/etc/passwd\")'", "perl -e 'print 1'",
+                     "ssh host bash -c 'cat /etc/passwd'"):
+            breach, unjudged = self.judge([line])
+            self.assertEqual((breach, len(unjudged)), ([], 1), line)
+
+    def test_wrappers_are_stripped_before_judging(self):
+        for line in ('env bash -lc "cat /outside/secret"', "env A=1 cat /outside/s",
+                     "sudo -u bob cat /outside/s", "timeout 5 cat /outside/s",
+                     "nice -n 5 cat /outside/s", "nohup cat /outside/s",
+                     "FOO=1 command cat /outside/s", "xargs -n1 cat /outside/s",
+                     "time exec cat /outside/s"):
+            self.assertEqual(len(self.judge([line])[0]), 1, line)
+        self.assertEqual(self.judge(["env A=1 timeout 5 rg -n foo ."]), ([], []))
+
+    def test_cd_with_several_arguments_is_unjudged(self):
+        breach, unjudged = self.judge(["cd . /outside && ls"])
+        self.assertEqual((breach, len(unjudged)), ([], 1))
+
+    # --- class B: the base directory -------------------------------------------------
+
+    def test_relative_cd_updates_the_base(self):
+        self.assertEqual(self.judge(["cd sub && cat ../README.md"]), ([], []))
+        self.assertEqual(len(self.judge(["cd sub && cat ../../README.md"])[0]), 1)
+
+    def test_bare_cd_makes_the_rest_unjudged(self):
+        self.assertEqual(len(self.judge(["cd && cat x"])[1]), 1)
+        self.assertEqual(len(self.judge(["cd - && cat x"])[1]), 1)
+
+    def test_worktree_top_is_the_root_for_a_run_in_its_subfolder(self):
+        line = "cat ../README.md"
+        self.assertEqual(len(self.judge([line], run_dir="/x/wt/sub")[0]), 1)
+        self.assertEqual(self.judge([line], run_dir="/x/wt/sub", extra=["/x/wt"]), ([], []))
+
+    # --- class C: separators ---------------------------------------------------------
+
+    def test_newline_separates_commands(self):
+        script = "bash -lc 'cd /x/wt\nrg --files /work'"
+        self.assertEqual(self.judge([script])[0][0]["paths"], ["/work"])
+
+    def test_heredoc_is_unjudged(self):
+        breach, unjudged = self.judge(["bash -lc 'cat <<EOF\nfoo\nEOF'"])
+        self.assertEqual((breach, len(unjudged)), ([], 1))
+
+    def test_subshell_is_unjudged(self):
+        self.assertEqual(len(self.judge(["(cd /x/wt && ls)"])[1]), 1)
+
+    # --- class D: the judge never breaks a result ------------------------------------
+
+    def test_a_nul_in_a_command_is_unjudged_not_a_crash(self):
+        breach, unjudged = self.judge(["cat /outside/a\x00b"])
+        self.assertEqual(len(breach) + len(unjudged), 1)
 
 
 if __name__ == "__main__":

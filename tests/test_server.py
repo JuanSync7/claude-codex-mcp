@@ -179,6 +179,39 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(err)
         self.assertIn("allowed_roots", body)
 
+    def test_allowed_root_with_a_nul_is_refused(self):
+        err, body = self.call({"prompt": "x", "cwd": self.work, "allowed_roots": ["/\x00"]})
+        self.assertTrue(err)
+        self.assertIn("allowed_roots", body)
+
+    def test_a_judge_crash_gives_null_and_the_result_and_log_still_come(self):
+        with mock.patch.dict(os.environ, self.env()):
+            spec = importlib.util.spec_from_file_location("server_inproc", SERVER)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        mod.SLOTS = threading.Semaphore(1)
+        with mock.patch.dict(os.environ, self.env()), \
+                mock.patch.object(mod, "judge_scope", side_effect=OSError("boom")):
+            res = mod.run_codex({"prompt": "x", "cwd": self.work})
+        body = json.loads(res["content"][0]["text"])
+        self.assertTrue(body["ok"])
+        self.assertIsNone(body["observed"]["scope_breach"])  # unknown, not []
+        self.assertEqual(body["observed"]["scope_error"], "OSError")
+        run = self.runs()[-1]
+        self.assertIsNone(run["scope_breaches"])
+
+    def test_worktree_subfolder_run_may_read_the_worktree_top(self):
+        repo = self.make_repo()
+        os.mkdir(os.path.join(repo, "sub"))
+        with open(os.path.join(repo, "sub", "f"), "w") as f:
+            f.write("x")
+        git(repo, "add", ".")
+        git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "sub")
+        err, body = self.call({"prompt": "x", "cwd": os.path.join(repo, "sub"),
+                               "worktree": True},
+                              FAKE_CMDS=[["cat ../a.txt", 0]])
+        self.assertEqual(body["observed"]["scope_breach"], [], body["observed"])
+
     # --- protocol ---------------------------------------------------------------
 
     def test_initialize_and_list(self):

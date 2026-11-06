@@ -112,10 +112,25 @@ def kill_running():
 
 
 # --- scope judge: flags, never blocks ------------------------------------------------
+# Principle: when the judge cannot be sure a token is not an outside path, the command is
+# unjudged, never clean. A breach reported clean is the failure this flag exists to prevent.
 
-_SHELLS = {"bash", "sh", "zsh", "dash"}
-_PATTERN_CHARS = set("^$()|[]{}+? \t")  # a token with one of these is a pattern, not a path
+_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "csh", "tcsh"}
+_INTERPRETERS = re.compile(r"^(python[\d.]*|perl|ruby|node|nodejs|php|lua|tclsh|osascript)$")
+_SEPARATORS = set(";&|\n")
+_WILD = "*?[{"          # a glob or brace character: the path is only known up to here
+_REGEX = "()|^$+\\"      # a regex character in a path-shaped token: not a path we can resolve
 _CACHE_DIRS = (".codex", os.path.join(".claude", "plugins"), os.path.join(".claude", "skills"))
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# wrapper -> options that take a separate value (skipped); None marks options we cannot follow
+_WRAPPERS = {
+    "env": ({"-u", "--unset"}, {"-C", "--chdir", "-S", "--split-string"}),
+    "sudo": ({"-u", "-g", "-h", "-p", "-U", "-r", "-t"}, {"-D", "-C", "-R"}),
+    "nice": ({"-n"}, set()), "nohup": (set(), set()), "command": (set(), set()),
+    "exec": ({"-a"}, set()), "time": (set(), set()),
+    "timeout": ({"-s", "-k", "--signal", "--kill-after"}, set()),
+    "xargs": ({"-I", "-n", "-P", "-d", "-L", "-E", "-s", "-l", "-i"}, {"-a", "--arg-file"}),
+}
 
 
 def _under(path, root):
@@ -127,14 +142,15 @@ def _real(path):
 
 
 def _path_shaped(tok):
-    return (tok.startswith("/") or tok.startswith("~") or ".." in tok.split("/")) \
-        and not (set(tok) & _PATTERN_CHARS)
+    return tok.startswith("/") or tok.startswith("~") or ".." in tok.split("/")
 
 
 def _split_chain(tokens):
     simple, cur = [], []
     for t in tokens:
-        if t in ("&&", "||", ";", "|", "&", ";;"):
+        if t in ("(", ")"):
+            raise ValueError("subshell or group")
+        if set(t) <= _SEPARATORS:
             if cur:
                 simple.append(cur)
             cur = []
@@ -146,15 +162,51 @@ def _split_chain(tokens):
 
 
 def _lex(text):
-    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    if "<<" in text:  # heredoc body lines are data; telling them from commands is unreliable
+        raise ValueError("heredoc")
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n")
+    lex.whitespace = " \t\r"  # a newline separates commands, so the lexer must not swallow it
     lex.whitespace_split = True
     return list(lex)
 
 
+def _unwrap(toks):
+    """The real command after VAR=val assignments and known wrappers (env, sudo, ...)."""
+    while toks:
+        if _ASSIGN.match(toks[0]):
+            toks = toks[1:]
+            continue
+        name = os.path.basename(toks[0])
+        if name not in _WRAPPERS:
+            return toks
+        takes, unfollowable = _WRAPPERS[name]
+        need_duration = name == "timeout"
+        i = 1
+        while i < len(toks):
+            t = toks[i]
+            if t.partition("=")[0] in unfollowable:
+                raise ValueError("%s option %s changes the directory or carries a script"
+                                 % (name, t))
+            if t in takes:
+                i += 2
+            elif t.startswith("-") and len(t) > 1:
+                i += 1
+            elif need_duration:
+                need_duration = False
+                i += 1
+            elif name == "env" and _ASSIGN.match(t):
+                i += 1
+            else:
+                break
+        toks = toks[i:]
+    return toks
+
+
 def judge_scope(commands, run_dir, extra_roots):
     """(breaches, unjudged) for the observed commands. A breach names a path outside the run
-    directory and `extra_roots`, or under an agent instruction cache; a command that cannot be
-    parsed is unjudged, which is not the same as clean. Flags only: nothing is blocked."""
+    directory and `extra_roots`, or under an agent instruction cache; a command the judge
+    cannot parse or cannot be sure of is unjudged, which is not the same as clean. Flags
+    only: nothing is blocked."""
     roots = [os.path.normpath(r) for r in [run_dir] + list(extra_roots)]
     roots += [os.path.realpath(r) for r in roots]
     home = os.path.expanduser("~")
@@ -163,42 +215,73 @@ def judge_scope(commands, run_dir, extra_roots):
         caches += [os.path.join(home, d), os.path.realpath(os.path.join(home, d))]
     breaches, unjudged = [], []
 
+    def resolve(tok, cwd):
+        """The directory or file a path token names, known up to its first wildcard."""
+        full = os.path.expanduser(tok)
+        wild = [full.index(c) for c in _WILD if c in full]
+        cut = min(wild) if wild else None
+        if cut is not None:
+            if ".." in full[cut:]:
+                raise ValueError("wildcard before a .. segment: %s" % tok)
+            full = full[:cut]
+            if not full.endswith("/"):
+                full = os.path.dirname(full) or "."  # a partial name: its parent is the floor
+        elif any(c in full for c in _REGEX):
+            raise ValueError("regex-like path token: %s" % tok)
+        return os.path.normpath(full if os.path.isabs(full) else os.path.join(cwd, full))
+
+    def check(tok, cwd, found):
+        full = resolve(tok, cwd)
+        real = _real(full)
+        if any(_under(full, c) or _under(real, c) for c in caches):
+            found.append((tok, "agent instruction cache"))
+        elif not any(_under(real, r) for r in roots):
+            found.append((tok, "outside the allowed roots"))
+        return full
+
     def judge_simple(toks, cwd, found):
-        """Judge one simple command; returns the cwd for the commands after it."""
+        """Judge one simple command; returns the base directory for the commands after it."""
+        toks = _unwrap(toks)
         if not toks:
             return cwd
-        if os.path.basename(toks[0]) in _SHELLS:
-            for i, t in enumerate(toks[1:], 1):
+        name = os.path.basename(toks[0])
+        rest = toks[1:]
+        if name in _SHELLS:
+            for i, t in enumerate(rest):
                 if t.startswith("-") and not t.startswith("--") and "c" in t:
-                    if i + 1 >= len(toks):
+                    if i + 1 >= len(rest):
                         raise ValueError("shell -c without a script")
-                    run_text(toks[i + 1], cwd, found, depth=1)
+                    run_text(rest[i + 1], cwd, found, depth=1)
                     return cwd
-        args = []
-        for t in toks[1:]:
-            if t.startswith("-"):
-                t = t.partition("=")[2] if "=" in t else ""
-            if t:
-                args.append(t)
-        for t in args:
+        elif _INTERPRETERS.match(name):
+            if any(t.startswith("-") and not t.startswith("--") and set(t[1:]) & set("ceEf")
+                   or t in ("--eval", "--exec", "--command") for t in rest):
+                raise ValueError("%s carries a script" % name)
+        else:  # an unknown wrapper (ssh, find -exec, ...) that carries a shell script
+            for i, t in enumerate(rest):
+                if os.path.basename(t) in _SHELLS and any(
+                        re.search(r"[\s;]", u) for u in rest[i + 1:]):
+                    raise ValueError("%s carries a quoted shell script" % name)
+        cands = []
+        for t in rest:
             if t.startswith("$") or "$(" in t or "`" in t:
                 raise ValueError("path built by the shell: %s" % t)
-        paths = [t for t in args if _path_shaped(t)]
-        if toks[0] == "cd":
-            if not args or args[0] == "-":
-                raise ValueError("cd target unknown")
-            paths = paths[:1]
-        for t in paths:
-            full = os.path.expanduser(t)
-            full = os.path.normpath(full if os.path.isabs(full) else os.path.join(cwd, full))
-            real = _real(full)
-            if any(_under(full, c) or _under(real, c) for c in caches):
-                found.append((t, "agent instruction cache"))
-            elif not any(_under(real, r) for r in roots):
-                found.append((t, "outside the allowed roots"))
-        if toks[0] == "cd" and paths:
-            t = os.path.expanduser(paths[0])
-            return os.path.normpath(t if os.path.isabs(t) else os.path.join(cwd, t))
+            if t.startswith("-") and len(t) > 1:
+                val = t.partition("=")[2] if "=" in t else (
+                    t[2:] if not t.startswith("--") else "")
+                if val and _path_shaped(val):
+                    cands.append(val)
+            else:
+                cands.append(t)
+        if name in ("cd", "pushd"):
+            if len(cands) != 1 or cands[0] == "-":
+                raise ValueError("cd target unknown or not a single directory")
+            return check(cands[0], cwd, found)
+        if name == "popd":
+            raise ValueError("popd: directory unknown")
+        for t in cands:
+            if _path_shaped(t):
+                check(t, cwd, found)
         return cwd
 
     def run_text(text, cwd, found, depth=0):
@@ -214,11 +297,10 @@ def judge_scope(commands, run_dir, extra_roots):
             continue
         found = []
         try:
-            run_text(text, run_dir, found)
+            run_text(text, os.path.normpath(run_dir), found)
         except ValueError as e:
             unjudged.append({"command": text, "reason": str(e)})
-            continue
-        if found:
+        if found:  # a breach seen before the judge gave up still counts
             breaches.append({"command": text, "paths": [p for p, _ in found],
                              "reason": "; ".join(sorted({r for _, r in found}))})
     return breaches, unjudged
@@ -517,9 +599,10 @@ def run_codex(args):
     want_wt = bool(args.get("worktree"))
     model = args.get("model")
     roots = args.get("allowed_roots") or []
-    if not isinstance(roots, list) or not all(isinstance(r, str) and os.path.isabs(r)
-                                              for r in roots):
-        return tool_result("allowed_roots must be a list of absolute paths: %r" % (roots,), True)
+    if not isinstance(roots, list) or not all(
+            isinstance(r, str) and os.path.isabs(r) and "\x00" not in r for r in roots):
+        return tool_result("allowed_roots must be a list of absolute paths without NUL: %r"
+                           % (roots,), True)
     if not isinstance(prompt, str) or not prompt.strip():
         return tool_result("prompt is required", True)
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
@@ -658,7 +741,14 @@ def run_codex(args):
             error = ("review void: the %s sandbox could write and the files changed are "
                      "unknown (%s)" % (sandbox, basis))
 
-    scope_breach, scope_unjudged = judge_scope(commands, run_dir, roots)
+    # the worktree's top is the root, so a run started in a subfolder of it may read its siblings
+    scope_error = None
+    try:
+        scope_breach, scope_unjudged = judge_scope(
+            commands, run_dir, ([worktree["path"]] if worktree else []) + roots)
+    except Exception as e:  # unknown (null), never clean ([]); the result must still be built
+        scope_breach = scope_unjudged = None
+        scope_error = type(e).__name__
 
     body = {
         "ok": error is None,
@@ -666,7 +756,8 @@ def run_codex(args):
         "message": message,
         "report": report,
         "observed": {"commands": commands, "files_changed": files, "files_basis": basis,
-                     "scope_breach": scope_breach, "scope_unjudged": scope_unjudged},
+                     "scope_breach": scope_breach, "scope_unjudged": scope_unjudged,
+                     "scope_error": scope_error},
         "mismatch": mismatch,
         "limited": limited,
         "worktree": worktree,
@@ -680,8 +771,8 @@ def run_codex(args):
         "model": model, "report": report_kind, "ok": body["ok"], "exit": rc,
         "error": error and error[:300], "limited_until": limited and limited["until"],
         "duration_s": duration, "usage": usage, "spend": "chatgpt-quota (notional)",
-        "commands": len(commands), "scope_breaches": len(scope_breach),
-        "scope_unjudged": len(scope_unjudged), "files_changed": None if files is None else len(files),
+        "commands": len(commands), "scope_breaches": None if scope_breach is None else len(scope_breach),
+        "scope_unjudged": None if scope_unjudged is None else len(scope_unjudged), "files_changed": None if files is None else len(files),
         "prompt_head": prompt[:200],
     })
     return tool_result(json.dumps(body, indent=1), error is not None)
