@@ -845,15 +845,16 @@ def snapshot(top):
     return snap
 
 
-def make_worktree(cwd):
+def make_worktree(cwd, owner):
+    """A new worktree of cwd's repo on branch <owner>/<name>; (its record, the folder to run in)."""
     top = git(cwd, "rev-parse", "--show-toplevel")
     common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if top is None or common is None:
         raise ValueError("worktree needs cwd inside a git repo: %s" % cwd)
     top, common = top.strip(), common.strip()
     name = "%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), secrets.token_hex(3))
-    path = os.path.join(common, "codex-worktrees", name)
-    branch = "codex/" + name
+    path = os.path.join(common, owner + "-worktrees", name)
+    branch = "%s/%s" % (owner, name)
     p = subprocess.run(["git", "-C", top, "worktree", "add", "-q", "-b", branch, path, "HEAD"],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, universal_newlines=True)
@@ -1031,18 +1032,84 @@ def usage_limit(said, now=None):
     return {"until": until and until.isoformat(), "said": hit[-1]}, until
 
 
-def limit_gate():
+def limit_gate(agent):
     """The refusal for a call made before a known usage-limit reset, or None."""
     with _limit_lock:
-        limited, until = LIMITED, LIMITED_UNTIL
+        limited, until = agent.limit()
     if until is None or datetime.datetime.now().astimezone() >= until:
         return None
     return {"ok": False, "limited": limited,
-            "error": "usage limit: not started; Codex said it resets at %s" % limited["until"]}
+            "error": "usage limit: not started; %s said it resets at %s"
+                     % (agent.label, limited["until"])}
+
+
+class Turn:
+    """What one agent run said and did, read from its output."""
+
+    def __init__(self, message=None, errors=(), commands=(), usage=None, thread=None,
+                 unparsed=(), limited=None, until=None):
+        self.message = message          # the final answer, or None
+        self.errors = list(errors)      # what the agent reported as failures
+        self.commands = list(commands)  # {"command", "exit_code"}; a code of None is unknown
+        self.usage, self.thread = usage, thread
+        self.unparsed = list(unparsed)  # output lines that were not events
+        self.limited, self.until = limited, until  # see usage_limit()
+
+
+class Codex:
+    """How to start Codex and read what it did. run_agent() does the rest, the same for
+    every agent: worktree, snapshot, slot, cancel, report check, scope judge and log."""
+    name, label = "codex", "Codex"
+    spend = "chatgpt-quota (notional)"
+
+    def bin(self):
+        return CODEX_BIN
+
+    def tool(self):
+        return tool_def()
+
+    def limit(self):
+        return LIMITED, LIMITED_UNTIL
+
+    def set_limit(self, limited, until):
+        global LIMITED, LIMITED_UNTIL
+        LIMITED, LIMITED_UNTIL = limited, until
+
+    def check_start(self, sandbox, run_dir, env):
+        """Why Codex must not be started in run_dir, or None."""
+        start, error = sandbox_start(sandbox, run_dir, env)
+        if error is None and os.path.realpath(start) != os.path.realpath(run_dir):
+            error = ("cwd is not visible inside the %s sandbox: a shell there starts in %s, "
+                     "not %s, so Codex would work on the wrong folder. Use a folder the sandbox "
+                     "shows, or workspace-write, which mounts cwd."
+                     % (sandbox, os.path.realpath(start), run_dir))
+        return error
+
+    def command(self, sandbox, run_dir, prompt, model, schema_file):
+        cmd = [CODEX_BIN, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+               "-c", 'sandbox_mode="%s"' % sandbox, "-C", run_dir]
+        if model:
+            cmd += ["-m", model]
+        if schema_file:
+            cmd += ["--output-schema", schema_file]
+        return cmd + ["--", prompt]
+
+    def read(self, out):
+        messages, errors, commands, usage, thread, unparsed, said = read_events(out)
+        limited, until = usage_limit(said)
+        return Turn(messages[-1] if messages else None, errors, commands, usage, thread,
+                    unparsed, limited, until)
+
+
+CODEX = Codex()
 
 
 def run_codex(args):
-    global LIMITED, LIMITED_UNTIL
+    return run_agent(CODEX, args)
+
+
+def run_agent(agent, args):
+    """One turn of `agent` for one tools/call; returns the tool result."""
     prompt = args.get("prompt")
     cwd = args.get("cwd")
     sandbox = args.get("sandbox") or DEFAULT_SANDBOX
@@ -1063,23 +1130,23 @@ def run_codex(args):
     if report_kind is not None and report_kind not in REPORTS:
         return tool_result("report must be one of %s, got %r" % (sorted(REPORTS), report_kind),
                            True)
-    gated = limit_gate()
+    gated = limit_gate(agent)
     if gated:
         return tool_result(json.dumps(gated, indent=1), True)
 
     worktree, run_dir = None, cwd
     if want_wt:
         try:
-            worktree, run_dir = make_worktree(cwd)
+            worktree, run_dir = make_worktree(cwd, agent.name)
         except (ValueError, RuntimeError) as e:
             return tool_result(str(e), True)
 
     env = dict(os.environ)
-    bindir = os.path.dirname(CODEX_BIN)
+    bindir = os.path.dirname(agent.bin())
     if bindir:
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
 
-    def refuse(error, body=None):  # codex never ran: undo the worktree made for it
+    def refuse(error, body=None):  # the agent never ran: undo the worktree made for it
         if worktree:
             cleanup = remove_worktree(cwd, worktree)
             if cleanup:
@@ -1089,14 +1156,9 @@ def run_codex(args):
             return tool_result(json.dumps(body, indent=1), True)
         return tool_result(error, True)
 
-    started = False  # set as codex itself starts: a worktree it may have touched is kept
+    started = False  # set as the agent itself starts: a worktree it may have touched is kept
     try:
-        start, error = sandbox_start(sandbox, run_dir, env)
-        if error is None and os.path.realpath(start) != os.path.realpath(run_dir):
-            error = ("cwd is not visible inside the %s sandbox: a shell there starts in %s, "
-                     "not %s, so Codex would work on the wrong folder. Use a folder the sandbox "
-                     "shows, or workspace-write, which mounts cwd."
-                     % (sandbox, os.path.realpath(start), run_dir))
+        error = agent.check_start(sandbox, run_dir, env)
         if error is not None:
             return refuse(error)
 
@@ -1110,50 +1172,45 @@ def run_codex(args):
             basis = "git-snapshot (shared tree: includes any other writer during the run)"
         before = snapshot(top) if top else None
 
-        cmd = [CODEX_BIN, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-               "-c", 'sandbox_mode="%s"' % sandbox, "-C", run_dir]
-        if model:
-            cmd += ["-m", model]
         schema_file = None
         if report_kind:
-            fd, schema_file = tempfile.mkstemp(prefix="codex-report-", suffix=".json")
+            fd, schema_file = tempfile.mkstemp(prefix=agent.name + "-report-", suffix=".json")
             with os.fdopen(fd, "w") as f:
                 json.dump(REPORTS[report_kind], f)
-            cmd += ["--output-schema", schema_file]
-        cmd += ["--", prompt]
+        cmd = agent.command(sandbox, run_dir, prompt, model, schema_file)
 
         t0 = time.monotonic()
         error, out, err, rc = None, "", "", None
         try:
             with SLOTS:
                 if CANCEL.is_set():  # queued behind another call when the client left
-                    return refuse("cancelled before codex started: the client closed "
-                                  "the connection")
-                gated = limit_gate()  # another call may have hit the limit meanwhile
+                    return refuse("cancelled before %s started: the client closed "
+                                  "the connection" % agent.name)
+                gated = limit_gate(agent)  # another call may have hit the limit meanwhile
                 if gated:
                     return refuse(gated["error"], gated)
                 started = True
                 try:
                     rc, out, err, why = run_tracked(cmd, run_dir, env)
                 except NotStarted as e:
-                    return refuse("could not start codex (%s): %s" % (CODEX_BIN, e))
+                    return refuse("could not start %s (%s): %s" % (agent.name, agent.bin(), e))
                 if why == "cancelled":
                     error = "cancelled mid-run: the client closed the connection"
                 elif why == "timeout":
-                    error = "codex timed out after %gs" % TIMEOUT
-                messages, events_err, commands, usage, thread, unparsed, said = read_events(out)
-                limited, until = usage_limit(said)
-                if until is not None:  # before the slot frees, so the next call in line sees it
+                    error = "%s timed out after %gs" % (agent.name, TIMEOUT)
+                turn = agent.read(out)
+                if turn.until is not None:  # before the slot frees: the next call sees it
                     with _limit_lock:
-                        if LIMITED_UNTIL is None or until >= LIMITED_UNTIL:
-                            LIMITED, LIMITED_UNTIL = limited, until
+                        known = agent.limit()[1]
+                        if known is None or turn.until >= known:
+                            agent.set_limit(turn.limited, turn.until)
         finally:
             if schema_file:
                 try:
                     os.remove(schema_file)
                 except OSError as e:  # harmless to the call, but say so in the server log
                     sys.stderr.write("warning: cannot remove %s: %s\n" % (schema_file, e))
-    except BaseException:  # an error before codex started: nothing in the worktree to keep
+    except BaseException:  # an error before the agent started: nothing in the worktree to keep
         if worktree and not started:
             cleanup = remove_worktree(cwd, worktree)
             if cleanup:
@@ -1167,11 +1224,10 @@ def run_codex(args):
         after = snapshot(top)
         files = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
 
-    message = messages[-1] if messages else None
-    report = None
-    if error is None and (rc != 0 or events_err):
-        error = "codex failed: " + ("\n".join(events_err) or err.strip()[-4000:]
-                                    or "(no stderr)")
+    message, report = turn.message, None
+    if error is None and (rc != 0 or turn.errors):
+        error = "%s failed: %s" % (agent.name, "\n".join(turn.errors) or err.strip()[-4000:]
+                                   or "(no stderr)")
     elif error is None and message is None:
         error = "no final message"
     elif error is None and report_kind:
@@ -1196,7 +1252,7 @@ def run_codex(args):
     scope_error = None
     try:
         scope_breach, scope_unjudged = judge_scope(
-            commands, run_dir, ([worktree["path"]] if worktree else []) + roots)
+            turn.commands, run_dir, ([worktree["path"]] if worktree else []) + roots)
     except Exception as e:  # unknown (null), never clean ([]); the result must still be built
         scope_breach = scope_unjudged = None
         scope_error = type(e).__name__
@@ -1206,23 +1262,24 @@ def run_codex(args):
         "error": error,
         "message": message,
         "report": report,
-        "observed": {"commands": commands, "files_changed": files, "files_basis": basis,
+        "observed": {"commands": turn.commands, "files_changed": files, "files_basis": basis,
                      "scope_breach": scope_breach, "scope_unjudged": scope_unjudged,
                      "scope_error": scope_error},
         "mismatch": mismatch,
-        "limited": limited,
+        "limited": turn.limited,
         "worktree": worktree,
-        "run": {"exit": rc, "sandbox": sandbox, "model": model, "thread": thread,
-                "usage": usage, "duration_s": duration, "unparsed_lines": unparsed},
+        "run": {"exit": rc, "sandbox": sandbox, "model": model, "thread": turn.thread,
+                "usage": turn.usage, "duration_s": duration, "unparsed_lines": turn.unparsed},
         "log_error": None,
     }
     body["log_error"] = log_run({
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "host": socket.gethostname(), "cwd": cwd, "worktree": worktree, "sandbox": sandbox,
         "model": model, "report": report_kind, "ok": body["ok"], "exit": rc,
-        "error": error and error[:300], "limited_until": limited and limited["until"],
-        "duration_s": duration, "usage": usage, "spend": "chatgpt-quota (notional)",
-        "commands": len(commands), "scope_breaches": None if scope_breach is None else len(scope_breach),
+        "error": error and error[:300],
+        "limited_until": turn.limited and turn.limited["until"],
+        "duration_s": duration, "usage": turn.usage, "spend": agent.spend,
+        "commands": len(turn.commands), "scope_breaches": None if scope_breach is None else len(scope_breach),
         "scope_unjudged": None if scope_unjudged is None else len(scope_unjudged), "files_changed": None if files is None else len(files),
         "prompt_head": prompt[:200],
     })
