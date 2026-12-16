@@ -1277,10 +1277,13 @@ class Agy:
             return "git (2.26 or newer) cannot list the config of %s" % root
         writable = [root] + AGY_REFUSED_ROOTS
         mine = os.environ.get("GIT_CONFIG_GLOBAL")  # the files may be absent, so not listed
-        for path in [mine] if mine else [
-                os.path.expanduser("~/.gitconfig"),
-                os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
-                             "git", "config")]:
+        paths = [mine] if mine else [
+            os.path.expanduser("~/.gitconfig"),
+            os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                         "git", "config")]
+        if os.environ.get("GIT_CONFIG_SYSTEM"):
+            paths.append(os.environ["GIT_CONFIG_SYSTEM"])
+        for path in paths:
             if _reaches(os.path.join(root, path), writable):
                 return "git reads its config from %s" % path
         fields = listed.split("\0")

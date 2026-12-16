@@ -50,7 +50,7 @@ what was **observed**, so the caller checks Codex's claims instead of trusting t
 Runs are `--ephemeral`, because a stored Codex thread can time out on the shared
 `~/.codex` thread lock. So each call is independent: put all the context in the prompt.
 Codex's own `--worktree` needs a stored thread, so `worktree: true` makes a git worktree
-here instead.
+here instead. The repo's git hooks do not run for it, `post-checkout` included.
 
 ## The tool
 

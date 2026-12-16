@@ -505,6 +505,7 @@ class AgyTest(unittest.TestCase):
                     {"GIT_CONFIG_GLOBAL": "absent"},  # git resolves it in the repo
                     {"GIT_CONFIG_GLOBAL": None, "HOME": repo, "XDG_CONFIG_HOME": self.work},
                     {"GIT_CONFIG_GLOBAL": None, "HOME": home, "XDG_CONFIG_HOME": None},
+                    {"GIT_CONFIG_SYSTEM": os.path.join(repo, "absent")},
                     {"GIT_CONFIG_GLOBAL": None, "XDG_CONFIG_HOME": os.path.join(repo, "x")}):
             with self.subTest(env=env):
                 err, body = self.call(cwd=repo, env=env)
