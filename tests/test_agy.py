@@ -416,48 +416,89 @@ class AgyTest(unittest.TestCase):
                 self.assertEqual(self.calls(), [])
                 self.assertFalse(os.path.exists(mark), "git ran the inner repo's filter")
         self.assertEqual(self.worktrees(inner), (1, 0))
+        tree = os.path.join(inner, "tree")
+        git(inner, "config", "--unset", "filter.x.smudge")
+        git(inner, "worktree", "add", "-q", "-b", "t", tree)
+        err, body = self.call(cwd=tree)  # nor in a worktree of it
+        self.assertTrue(err)
+        self.assertIn("inside the repo %s." % os.path.realpath(outer), body)
 
     def test_a_worktree_kept_inside_its_repo_is_not_a_repo_in_a_repo(self):
         repo = self.make_repo()
         tree = os.path.join(repo, ".worktrees", "x")
         git(repo, "worktree", "add", "-q", "-b", "x", tree)
-        err, body = self.call(cwd=tree, sandbox="workspace-write")
-        self.assertFalse(err, body)
+        inner = os.path.join(tree, "inner")  # a worktree inside a worktree
+        git(repo, "worktree", "add", "-q", "-b", "y", inner)
+        for cwd in (tree, inner):
+            err, body = self.call(cwd=cwd, sandbox="workspace-write")
+            self.assertFalse(err, body)
 
-    def test_editing_is_refused_where_git_config_names_a_file_agy_can_write(self):
-        refused = os.path.join(self.tmp.name, "refused")
+    def test_a_repo_planted_in_a_worktree_the_server_made_is_refused(self):
+        repo = self.make_repo()
+        _, body = self.call(cwd=repo, worktree=True)
+        planted = os.path.join(body["worktree"]["path"], "sub")  # it is under repo's .git
+        git(repo, "init", "-q", planted)
+        err, body = self.call(cwd=planted)
+        self.assertTrue(err)
+        self.assertIn("inside the repo", body)
+
+    def test_editing_is_refused_where_the_git_config_may_run_a_file_agy_wrote(self):
+        outside, refused = [os.path.join(self.tmp.name, d) for d in ("outside", "refused")]
         os.mkdir(refused)
-        outside = os.path.join(self.tmp.name, "outside")
-        for key, value, ok in (
-                ("include.path", refused + "/absent.conf", False),
-                ("include.path", "../.gitconfig", False),  # relative to .git/config
-                ("includeIf.gitdir:/nowhere/.path", "../absent", False),
-                ("include.path", outside, True),
-                ("filter.x.clean", "./tools/clean.sh %f", False),
-                ("filter.x.process", "sh calc.py", False),
-                ("filter.x.smudge", "'%s/a b' --x" % refused, False),
-                ("filter.x.clean", "cat 'unclosed", False),  # cannot be told: refused
-                ("filter.lfs.clean", "git-lfs clean -- %f", True),
-                ("filter.x.clean", outside + "/bin/strip", True)):
-            with self.subTest(key=key, value=value):
+        os.symlink(outside, refused + "/link")
+        mine = os.path.join(self.tmp.name, "gitconfig")  # the owner's global config
+        lfs = {"clean": "git-lfs clean -- %f", "smudge": "git-lfs smudge -- %f",
+               "process": "git-lfs filter-process"}
+        cases = [("local", "filter.lfs." + k, v, True) for k, v in lfs.items()] + [
+            ("local", "include.path", outside, False),  # git resolves it in ways of its own
+            ("local", "includeIf.gitdir:/nowhere/.path", outside, False),
+            ("local", "filter.x.clean", "python3 absent.py", False),
+            ("local", "filter.x.process", "cat", False),
+            ("local", "filter.x.smudge", "git-lfs smudge -- %f; cat", False),
+            ("local", "lfs.extension.x.clean", "cat", False),
+            ("global", "filter.lfs.clean", lfs["clean"], True),
+            ("global", "filter.x.clean", "cat", False),
+            ("global", "include.path", outside, True),
+            ("global", "include.path", refused + "/absent", False),
+            ("global", "include.path", refused + "/link", False),  # the link can be replaced
+            ("global", "include.path", "%(prefix)/x", False),
+            ("global", "includeIf.gitdir:/nowhere/.path", "repo/absent", False)]
+        for scope, key, value, ok in cases:
+            with self.subTest(scope=scope, key=key, value=value):
                 repo = self.make_repo()
-                with open(os.path.join(repo, "calc.py"), "w") as f:
-                    f.write("x")
-                git(repo, "config", key, value)
-                err, body = self.call(cwd=repo, sandbox="workspace-write")
-                self.assertEqual(err, not ok, body)
-                if not ok:
-                    self.assertIn(key.lower(), body.lower())
-                    self.assertIn("read-only", body)
+                self.addCleanup(shutil.rmtree, repo, True)
+                with open(os.path.join(repo, "clean"), "w") as f:
+                    f.write("a file, not git-lfs's command")
+                open(mine, "w").close()
+                git(repo, "config", *(["--file", mine] if scope == "global" else []), key, value)
+                for args in ({"sandbox": "workspace-write"}, {"worktree": True}):
+                    err, body = self.call(cwd=repo, env={"GIT_CONFIG_GLOBAL": mine}, **args)
+                    self.assertEqual(err, not ok, body)
+                    if not ok:
+                        self.assertIn(key.lower(), body.lower())
+                        self.assertIn("read-only", body)
+                        self.assertEqual(self.worktrees(repo), (1, 0))
+                for args in ({"worktree": False}, {"worktree": True}):
+                    err, body = self.call(cwd=repo, env={"GIT_CONFIG_GLOBAL": mine},
+                                          sandbox="read-only", **args)
+                    self.assertFalse(err, body)
                 shutil.rmtree(repo)
 
-    def test_a_filter_kept_in_the_repo_is_refused_in_a_worktree_too(self):
+    def test_editing_is_refused_in_the_repo_that_holds_the_owners_git_config(self):
         repo = self.make_repo()
-        git(repo, "config", "filter.x.clean", "./clean.sh")
-        err, body = self.call(cwd=repo, worktree=True)  # which is inside .git
+        with open(os.path.join(repo, "a.txt"), "w") as f:
+            f.write("[user]\n\tname = x\n")
+        err, body = self.call(cwd=repo, env={"GIT_CONFIG_GLOBAL": os.path.join(repo, "a.txt")})
         self.assertTrue(err)
-        self.assertIn("filter.x.clean", str(body))
-        self.assertEqual(self.worktrees(repo), (1, 0))
+        self.assertIn("a.txt", body)
+
+    def test_no_filter_runs_before_the_worktree_is_refused(self):
+        repo, mark = self.make_repo(), os.path.join(self.tmp.name, "ran")
+        git(repo, "config", "filter.x.smudge", "touch %s; cat" % mark)
+        with open(os.path.join(repo, ".git", "info", "attributes"), "w") as f:
+            f.write("* filter=x\n")
+        self.assertTrue(self.call(cwd=repo, worktree=True)[0])
+        self.assertFalse(os.path.exists(mark))
 
     def test_the_servers_own_git_runs_no_hooks(self):
         repo, mark = self.make_repo(), os.path.join(self.tmp.name, "hooked")

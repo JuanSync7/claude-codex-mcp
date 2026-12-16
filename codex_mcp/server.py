@@ -52,7 +52,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import signal
 import socket
 import subprocess
@@ -95,6 +94,8 @@ LOG_PATH = setting("CODEX_MCP_LOG")
 AGY_BIN = setting("AGY_MCP_BIN")  # empty: the agy tool is not offered
 AGY_MODEL = setting("AGY_MCP_MODEL")
 AGY_REFUSED_ROOTS = [p for p in setting("AGY_MCP_REFUSED_ROOTS").split(os.pathsep) if p]
+LFS_FILTERS = ("git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs smudge --skip -- %f",
+               "git-lfs filter-process", "git-lfs filter-process --skip")
 AGY_HELPER_TIMEOUT = 30  # seconds for agy's own short commands: login, usage, conversations
 TIMEOUT = None  # seconds; set and checked in configure()
 SLOTS = None    # CODEX_MCP_MAX_PARALLEL: a semaphore, or a no-op for none; set in configure()
@@ -383,6 +384,12 @@ _GIT_OPTS = _opts(
 
 def _under(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _reaches(path, roots):
+    """Whether path is under one of roots, as it is written or with its links followed."""
+    return any(_under(form(path), os.path.realpath(root)) or _under(form(path), root)
+               for root in roots for form in (os.path.normpath, os.path.realpath))
 
 
 def _real(path):
@@ -1134,8 +1141,9 @@ class Codex:
         """(the model to run, why it is refused)."""
         return asked, None
 
-    def check_source(self, cwd):
-        """Why the server must not make a worktree of the repo around cwd, or None."""
+    def check_source(self, sandbox, cwd):
+        """Why the server must not make a worktree of the repo around cwd, or None. Asked
+        before it is made, because git runs the repo's filters to fill it."""
         return None
 
     def check_folder(self, sandbox, run_dir):
@@ -1232,48 +1240,59 @@ class Agy:
             return None, None, None, (
                 "git takes %s for the repo of %s, with its data in %s; agy would take %s"
                 % (top, run_dir, gitdir, root))
-        folder = root
-        while folder != os.path.dirname(folder):
-            outer = agy.repo_root(os.path.dirname(folder))
+        inner, data = root, common
+        while inner != os.path.dirname(inner):
+            outer = agy.repo_root(os.path.dirname(inner))
             if outer is None:
                 break
-            if not _under(common, os.path.realpath(os.path.join(outer, ".git"))):
+            found = git(outer, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            around = os.path.realpath(found[:-1]) if found else None
+            if around is None or data != around and not _under(data,
+                                                               os.path.join(around, "modules")):
                 return None, None, None, (
                     "%s is a repo inside the repo %s. A run in the outer one could have made it, "
                     "and git runs programs its config names, so agy is not run there"
-                    % (folder, outer))
-            folder = outer  # a worktree or submodule of the outer repo
+                    % (inner, outer))
+            inner, data = outer, around  # a worktree or a submodule of the outer repo
         return root, gitdir, common, None
 
-    def check_source(self, cwd):
-        return self.repo(cwd)[3]
+    def check_source(self, sandbox, cwd):
+        root, _, _, error = self.repo(cwd)
+        if error or root is None or sandbox == "read-only":
+            return error
+        return self.no_edit(self.config_refusal(root))
 
-    def writable_config(self, root):
-        """The first git config entry that names a file agy can write, as "key = value", or
-        None. An included file can name programs; a filter is one, and git status runs it."""
-        listed = git(root, "config", "--show-origin", "-z", "--list")
+    def no_edit(self, why):
+        return why and ("agy may not edit here: %s. Use another folder, or sandbox read-only."
+                        % why)
+
+    def config_refusal(self, root):
+        """Why git's config for the repo at root may run a file agy wrote, or None. What a value
+        points at is git's to resolve, so the repo's own config may include nothing, and a
+        filter, which git status runs, must be one of git-lfs's."""
+        listed = git(root, "config", "--show-scope", "--show-origin", "-z", "--list")
         if listed is None:
-            return "(git cannot list its config)"
-        dot_git = os.path.realpath(os.path.join(root, ".git"))  # denied to agy
-        writable = [root] + [os.path.realpath(p) for p in AGY_REFUSED_ROOTS]
-        parts = listed.split("\0")
-        for origin, entry in zip(parts[::2], parts[1::2]):
+            return "git (2.26 or newer) cannot list the config of %s" % root
+        writable = [root] + AGY_REFUSED_ROOTS
+        fields = listed.split("\0")
+        for scope, origin, entry in zip(fields[::3], fields[1::3], fields[2::3]):
             key, _, value = entry.partition("\n")
-            base, words = root, []
+            why = "its git config has %s = %s" % (key, value)
+            source = origin[len("file:"):] if origin.startswith("file:") else None
+            if scope not in ("local", "worktree") and source is not None:
+                if _reaches(source, writable):
+                    return "git reads its config from %s" % source
             if key == "include.path" or key.startswith("includeif.") and key.endswith(".path"):
-                if origin.startswith("file:"):  # relative to the file that includes it
-                    base = os.path.dirname(os.path.join(root, origin[len("file:"):]))
-                words = [value]
-            elif key.startswith("filter.") and key.endswith((".clean", ".smudge", ".process")):
-                try:
-                    words = [w for w in shlex.split(value)
-                             if "/" in w or os.path.isfile(os.path.join(root, w))]
-                except ValueError:
-                    return "%s = %s" % (key, value)
-            for word in words:
-                path = os.path.realpath(os.path.join(base, os.path.expanduser(word)))
-                if any(_under(path, w) for w in writable) and not _under(path, dot_git):
-                    return "%s = %s" % (key, value)
+                if scope in ("local", "worktree") or source is None or "%(" in value:
+                    return why
+                target = os.path.join(os.path.dirname(source), os.path.expanduser(value))
+                if _reaches(target, writable):
+                    return why
+            elif key.startswith("lfs.extension."):  # programs git-lfs runs
+                return why
+            elif (key.startswith("filter.") and key.endswith((".clean", ".smudge", ".process"))
+                  and value not in LFS_FILTERS):
+                return why
         return None
 
     def edit_refusal(self, run_dir, root, gitdir, common):
@@ -1294,20 +1313,16 @@ class Agy:
             return "git cannot list the files of %s" % root
         if any(entry.startswith("160000 ") for entry in index.split("\0")):
             return "%s has submodules" % root
-        named = self.writable_config(root)
-        if named:
-            return "its git config names a file agy could write: %s" % named
-        return None
+        return self.config_refusal(root)
 
     def check_folder(self, sandbox, run_dir):
         root, gitdir, common, error = self.repo(run_dir)
         if error:
             return error
         if sandbox != "read-only":
-            error = self.edit_refusal(run_dir, root, gitdir, common)
+            error = self.no_edit(self.edit_refusal(run_dir, root, gitdir, common))
             if error:
-                return ("agy may not edit here: %s. Use another folder, worktree: true, or "
-                        "sandbox read-only." % error)
+                return error
         odd = [p for p in (root, gitdir, common) if p and not agy.nameable(p)]
         if odd:
             return "a permission rule cannot name a folder with ( ) or * in it: %s" % odd[0]
@@ -1410,7 +1425,7 @@ def run_agent(agent, args):
 
     worktree, run_dir = None, cwd
     if want_wt:
-        refused = agent.check_source(cwd)
+        refused = agent.check_source(sandbox, cwd)
         if refused:
             return tool_result(refused, True)
         try:

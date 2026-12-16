@@ -176,8 +176,13 @@ data `agy` cannot reach. It is refused:
   cannot start under `/dev/shm`;
 - when the git data lies among the repo's files, other than in `.git`;
 - in a repo with submodules, because `git status` goes into each one with that one's config;
-- when the git config includes a file, or runs a filter, that lies among the repo's files or under
-  the folders above.
+- when the repo's own git config includes any other file, or any git config in use sets a filter
+  other than git-lfs's, because `git status` runs filters. Includes in your global config are fine
+  unless they, or that config itself, lie in the repo or under the folders above.
+
+This covers the git commands the server runs itself; they also run no hooks. Your own `git commit`
+still runs hooks kept among the repo's files (`core.hooksPath`, as husky sets it), which `agy` may
+edit like any other file: look at `files_changed` first.
 
 A run can still make a new repo in a subfolder. It shows in `files_changed` as that folder (not
 when the repo ignores it), or in `observed.host_config` when it is `cwd` itself. Do not run git
