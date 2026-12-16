@@ -197,6 +197,42 @@ class InstallTest(unittest.TestCase):
         self.assertIn("codex login", out)
         self.assertEqual(self.calls(), [])
 
+    def agy(self):
+        """A fake agy, logged in unless FAKE_AGY_LOGGED_OUT is set."""
+        return executable(os.path.join(self.tmp.name, "agy"), """#!/bin/sh
+if [ "$1 $2" = "login --status" ] && [ -n "$FAKE_AGY_LOGGED_OUT" ]; then
+    echo "not signed in"; exit 1
+fi
+""")
+
+    def test_without_agy_the_entry_does_not_mention_it(self):
+        self.run_install("install")
+        self.assertEqual([k for k in self.entry()["env"] if k.startswith("AGY")], [])
+
+    def test_agy_is_registered_when_configured(self):
+        self.write_config(AGY_MCP_BIN=self.agy(), AGY_MCP_MODEL="gemini-test-high")
+        code, out = self.run_install("install")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.entry()["env"]["AGY_MCP_BIN"], self.values["AGY_MCP_BIN"])
+        self.assertEqual(self.entry()["env"]["AGY_MCP_MODEL"], "gemini-test-high")
+        self.assertEqual(self.run_install("status")[0], 0)
+
+    def test_agy_problems_are_found_before_anything_changes(self):
+        agy = self.agy()
+        for change, env, want in (
+                ({"AGY_MCP_BIN": agy, "AGY_MCP_MODEL": "gemini-test-high"},
+                 {"FAKE_AGY_LOGGED_OUT": "1"}, "agy login"),
+                ({"AGY_MCP_BIN": agy, "AGY_MCP_MODEL": None}, {}, "[not set] AGY_MCP_MODEL"),
+                ({"AGY_MCP_BIN": agy, "AGY_MCP_MODEL": "claude-test"}, {}, "AGY_MCP_MODEL must"),
+                ({"AGY_MCP_BIN": "agy", "AGY_MCP_MODEL": "gemini-test-high"}, {},
+                 "AGY_MCP_BIN must be an absolute path")):
+            with self.subTest(want):
+                self.write_config(**change)
+                code, out = self.run_install("install", **env)
+                self.assertEqual(code, 3, out)
+                self.assertIn(want, out)
+                self.assertEqual(self.calls(), [])
+
     def test_server_that_does_not_start_is_not_registered(self):
         broken = executable(os.path.join(self.tmp.name, "python-broken"),
                             "#!/bin/sh\necho boom >&2\nexit 1\n")

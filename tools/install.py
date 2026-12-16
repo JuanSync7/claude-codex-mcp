@@ -1,6 +1,6 @@
 """Register the Codex MCP server with Claude Code from config.env, and keep the repo clean.
 
-    install    check everything first (config, this host, codex login, the routing rule in
+    install    check everything first (config, this host, codex and agy login, the rule in
                CLAUDE.md, that the server starts and lists its tool), then add the
                user-scope MCP entry "codex"; a second run with the same config changes
                nothing, a changed config replaces the entry
@@ -46,16 +46,20 @@ OPTIONAL = {
     "CODEX_MCP_TIMEOUT": "1800",
     "CODEX_MCP_MAX_PARALLEL": NO_LIMIT,
     "CODEX_MCP_LOG": "~/.local/state/codex-mcp/runs.jsonl",
+    "AGY_MCP_BIN": "",
+    "AGY_MCP_MODEL": "",
     "CLAUDE_BIN": "claude",
     "CLAUDE_CONFIG": "~/.claude.json",
     "CLAUDE_MD": "~/.claude/CLAUDE.md",
     "LEAKCHECK_WORDS": "",
 }
-# Keys passed to the server in the entry's env; the rest are for this script only.
+# Keys passed to the server in the entry's env (an empty one is left out); the rest are for
+# this script only.
 SERVER_KEYS = ("CODEX_MCP_BIN", "CODEX_MCP_HOST", "CODEX_MCP_DEFAULT_SANDBOX",
-               "CODEX_MCP_TIMEOUT", "CODEX_MCP_MAX_PARALLEL", "CODEX_MCP_LOG")
-PATH_KEYS = ("CODEX_MCP_PYTHON", "CODEX_MCP_BIN", "CODEX_MCP_LOG", "CLAUDE_CONFIG",
-             "CLAUDE_MD")
+               "CODEX_MCP_TIMEOUT", "CODEX_MCP_MAX_PARALLEL", "CODEX_MCP_LOG",
+               "AGY_MCP_BIN", "AGY_MCP_MODEL")
+PATH_KEYS = ("CODEX_MCP_PYTHON", "CODEX_MCP_BIN", "CODEX_MCP_LOG", "AGY_MCP_BIN",
+             "CLAUDE_CONFIG", "CLAUDE_MD")
 
 
 class Fail(Exception):
@@ -115,11 +119,14 @@ def load_config(path):
         if key in cfg:
             cfg[key] = os.path.expanduser(cfg[key])
 
-    for key in ("CODEX_MCP_PYTHON", "CODEX_MCP_BIN"):
-        if key in cfg and not (os.path.isabs(cfg[key]) and os.path.isfile(cfg[key])
+    for key in ("CODEX_MCP_PYTHON", "CODEX_MCP_BIN", "AGY_MCP_BIN"):
+        if cfg.get(key) and not (os.path.isabs(cfg[key]) and os.path.isfile(cfg[key])
                                and os.access(cfg[key], os.X_OK)):
             problems.append("%s must be an absolute path to an executable: %r"
                             % (key, cfg[key]))
+    if cfg["AGY_MCP_BIN"] and not cfg["AGY_MCP_MODEL"]:
+        problems.append("[not set] AGY_MCP_MODEL (needed with AGY_MCP_BIN; `agy models` lists "
+                        "them)")
     if cfg["CODEX_MCP_DEFAULT_SANDBOX"] not in SANDBOXES:
         problems.append("CODEX_MCP_DEFAULT_SANDBOX must be one of %s: %r"
                         % (", ".join(SANDBOXES), cfg["CODEX_MCP_DEFAULT_SANDBOX"]))
@@ -216,6 +223,14 @@ def preflight(cfg, want):
     if p.returncode != 0:
         problems.append("codex is not logged in (`codex login status` exit %d: %s) - run "
                         "`codex login`" % (p.returncode, p.stdout.strip()[-300:]))
+    if cfg["AGY_MCP_BIN"]:
+        p = subprocess.run([cfg["AGY_MCP_BIN"], "login", "--status"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True)
+        if p.returncode != 0:
+            problems.append("agy is not signed in (`agy login --status` exit %d: %s) - run "
+                            "`agy login`, or leave AGY_MCP_BIN empty"
+                            % (p.returncode, p.stdout.strip()[-300:]))
     state = routing_state(cfg)
     if state != "current":
         problems.append("the routing rule in %s is %s - run `make routing` to %s it. "
@@ -228,7 +243,8 @@ def preflight(cfg, want):
 
 
 def smoke_test(entry):
-    """Start the server as Claude would and check it lists the codex tool; [] when it does."""
+    """Start the server as Claude would and check it lists its tools; [] when it does."""
+    expected = [NAME] + (["agy"] if "AGY_MCP_BIN" in entry["env"] else [])
     env = dict(os.environ)
     env.update(entry["env"])
     reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -249,7 +265,7 @@ def smoke_test(entry):
             continue
         if isinstance(msg, dict) and msg.get("id") == 2:
             tools = [t.get("name") for t in (msg.get("result") or {}).get("tools", [])]
-    if p.returncode != 0 or tools != [NAME]:
+    if p.returncode != 0 or tools != expected:
         return ["the server does not start as configured (exit %s, tools %r):\n%s"
                 % (p.returncode, tools, p.stderr.strip()[-2000:] or "(no stderr)")]
     return []
@@ -257,7 +273,7 @@ def smoke_test(entry):
 
 def desired_entry(cfg):
     return {"type": "stdio", "command": cfg["CODEX_MCP_PYTHON"], "args": [SERVER],
-            "env": {k: cfg[k] for k in SERVER_KEYS}}
+            "env": {k: cfg[k] for k in SERVER_KEYS if cfg[k]}}
 
 
 def current_entry(cfg):

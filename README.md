@@ -4,7 +4,8 @@ Lets Claude Code call OpenAI Codex as a tool: a reviewer for work Claude wrote, 
 for a well-scoped task while Claude coordinates. It is a small stdio MCP server
 (`codex_mcp/server.py`, Python standard library only) that wraps `codex exec --json`, plus
 an installer that checks everything and then registers it with Claude Code from a
-gitignored config file.
+gitignored config file. It can also offer Google's Antigravity CLI (`agy`, Gemini models) as
+a second tool; see [The agy tool](#the-agy-tool).
 
 ## Quick start
 
@@ -135,6 +136,40 @@ appended to a JSONL log (mode 0600) with its host, directory, sandbox, outcome a
 token usage and the start of its prompt. Spend is the owner's ChatGPT quota (notional, not
 billed).
 
+## The agy tool
+
+`agy(prompt, cwd, sandbox?, report?, worktree?, model?, allowed_roots?)` runs one headless
+turn of the Antigravity CLI. It takes the same arguments and returns the same envelope as
+`codex`, and shares its timeout, slots, default sandbox, reports and log. To offer it:
+
+1. Install `agy`, and sign in with `agy login` (`--no-browser` over SSH).
+2. Set `AGY_MCP_BIN` and `AGY_MCP_MODEL` in `config.env` (`agy models` lists the models).
+3. Run `make install` and restart Claude Code. The tool is `mcp__codex__agy`.
+
+**Before company code goes to it:** on a personal Google account, with **Enable Telemetry** on,
+Google may use what `agy` reads to improve its models, and people may review it. The choice is
+saved with the account, not in a file, so neither the server nor the installer can check it.
+Look in `agy`, under `/config`.
+
+What differs from `codex`:
+
+| | `agy` |
+|---|---|
+| `model` | Only `gemini-*`. `agy` also runs other vendors' models, and a reviewer from the author's own family is no second opinion. |
+| `sandbox: "read-only"` | Reads files; no edits and no shell, so it cannot run tests. The shell goes too because `agy` uses `sed` where its edit tool is denied. |
+| `sandbox: "workspace-write"` | Edits under `cwd`, and runs commands in `agy`'s terminal sandbox: no network, most of the home folder hidden, `.git` read-only, so it cannot commit. `/tmp` and some caches (pip, uv, go-build) stay writable, and changes there are not in `files_changed`. A run whose sandbox turns out to be off is an error; `agy` then denies its commands. |
+| Refused folders | One with files that `agy` would run on the host, outside its sandbox: anything in `.agents` (or `.agent`, `_agents`, `_agent`) other than rules and skills, such as `hooks.json` and `mcp_config.json`, or a `.gemini/config.json`, from `cwd` up to the repo top. With `workspace-write`, also one under `AGY_MCP_HIDDEN_ROOT`, where its shell cannot start. |
+| `observed.commands` | `exit_code` is `null` when `agy` did not say. Work done by subagents may not be listed; `files_changed` still shows what it changed. |
+| `observed.tool_errors` | Tool calls that failed or were denied. `agy` ends such a run as a success, so `ok` can be true with entries here. `null` for `codex`, which does not report them. |
+| `observed.host_config` | Files of the refused kind that are there after the run, ignored ones included. The run could not have started with them, so the run made them; check them before you merge. `null` when unknown, and for `codex`. |
+| `limited` | Read from `agy usage --json` after a failed run, with the reset time of the last used-up Gemini quota. If the quota cannot be read, `error` says so. Its gate is separate from Codex's. |
+| `run.cleanup_error` | `agy` saves every conversation. The server deletes its own afterwards; this says why it could not, else `null`. `agy`'s own delete leaves a short transcript under `~/.gemini/antigravity-cli/brain/`. |
+| Branch, spend | Worktrees are on `agy/<name>` under `agy-worktrees`. Spend is the owner's Antigravity plan quota (notional); paid overage credits are switched off for every run. |
+
+The server sets every `agy` setting that decides what a run may do, so your own
+`settings.json` cannot widen it. Your own global hooks and MCP servers (`~/.gemini/config`)
+still load. `agy`'s self-update is off during these runs; update it yourself with `agy update`.
+
 ## The routing rule
 
 Registering the tool does not tell Claude when to use it. `codex_mcp/routing.md` holds
@@ -150,10 +185,10 @@ show the rule. `make uninstall` removes the copy.
 Before it changes anything, it checks, and lists every problem in one run:
 
 - `config.env` is complete and valid, and `CODEX_MCP_HOST` is this host.
-- `codex login status` succeeds.
+- `codex login status` succeeds, and `agy login --status` when `AGY_MCP_BIN` is set.
 - The routing rule is present and current.
 - The server starts with exactly the command and environment that would be registered,
-  and lists its `codex` tool.
+  and lists its `codex` tool (and `agy`, when set).
 
 Only then does it create the log directory (mode 0700) and register the user-scope entry
 through `claude mcp add-json`, so Claude Code stays the only writer of its own config. If
@@ -179,14 +214,17 @@ anything is changed. Each optional key that is left out prints a `[using default
 | `CODEX_MCP_TIMEOUT` | no | `1800` | server | Seconds per call. After that, Codex's process group is killed. |
 | `CODEX_MCP_MAX_PARALLEL` | no | `none` | server | Codex runs at once, or `none` for no limit. Past a limit, further calls wait. The limit is per server, and each Claude Code session starts its own. |
 | `CODEX_MCP_LOG` | no | `~/.local/state/codex-mcp/runs.jsonl` | server | The run log. |
+| `AGY_MCP_BIN` | no | | server | The `agy` executable. Left empty, the `agy` tool is not offered. |
+| `AGY_MCP_MODEL` | no | | server | The model `agy` runs when a call names none, a `gemini-*` one. Needed with `AGY_MCP_BIN`. |
 | `CLAUDE_BIN` | no | `claude` | installer | The Claude Code CLI. |
 | `CLAUDE_CONFIG` | no | `~/.claude.json` | installer | Where Claude Code keeps user-scope MCP entries. It is read to compare against, and never written. |
 | `CLAUDE_MD` | no | `~/.claude/CLAUDE.md` | installer | The instructions file that `make routing` adds the routing rule to. |
 | `LEAKCHECK_WORDS` | no | | leak check | Comma-separated words that must never be committed. |
 
 The server also reads `CODEX_MCP_REPORTS` (the report schemas; by default `reports.json`
-beside it) and `CODEX_MCP_LIMITS` (by default `limits.json` beside it). The installer sets
-neither. `limits.json` says how Codex words the usage limit, which it gives only as free
+beside it), `CODEX_MCP_LIMITS` (by default `limits.json` beside it) and
+`AGY_MCP_HIDDEN_ROOT` (by default `/dev/shm`, the folder `agy`'s sandbox keeps its own files
+in). The installer sets none of them. `limits.json` says how Codex words the usage limit, which it gives only as free
 text: `match` finds the message, `reset_at` captures the reset time (one group) and
 `reset_format` reads it with `strptime`. Codex gives a clock time with no date, so a time
 already past today means tomorrow, and a time the clock skips or repeats on a clock change
@@ -223,8 +261,9 @@ and the server keeps serving.
 
 ## Tests
 
-`make test` runs the suites against a fake `codex` and a fake `claude` in throwaway
-directories under `/dev/shm`. They never touch the real Claude config, Codex or its quota.
+`make test` runs the suites against a fake `codex`, `agy` and `claude` in throwaway
+directories under `/dev/shm`. They never touch the real Claude config, the real agents or
+their quota.
 `tests/test_docs.py` checks this README against the code: the config table, the exit
 codes and the make targets.
 

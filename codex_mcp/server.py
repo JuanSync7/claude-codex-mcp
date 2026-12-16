@@ -33,6 +33,13 @@ Config (environment, set in the MCP entry):
                                (default limits.json beside this file)
     CODEX_MCP_LOG              run log (default ~/.local/state/codex-mcp/runs.jsonl;
                                its directory must exist - `make install` makes it)
+    AGY_MCP_BIN                agy executable; the agy tool is offered only when this is set
+    AGY_MCP_MODEL              the gemini-* model agy runs (needed with AGY_MCP_BIN)
+    AGY_MCP_HIDDEN_ROOT        the folder agy's sandbox uses for itself, where its shell
+                               cannot run (default /dev/shm)
+
+The second tool, `agy`, runs the Antigravity CLI the same way (agy.py); the timeout, the
+slots, the default sandbox, the reports and the log are shared.
 
 Exit codes: 0 OK (stdin closed, no call running), 1 FAILED (internal error, or stdin closed
 while calls ran: they are cancelled, logged and counted), 3 CONFIG (a setting is wrong;
@@ -54,6 +61,10 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:  # it is there when run as a script, not when loaded as a module
+    sys.path.insert(0, HERE)
+import agy  # noqa: E402
+
 NO_LIMIT = "none"  # the CODEX_MCP_MAX_PARALLEL value that sets no limit
 SANDBOXES = ("read-only", "workspace-write")  # danger-full-access is never offered
 
@@ -65,6 +76,9 @@ DEFAULTS = {
     "CODEX_MCP_REPORTS": os.path.join(HERE, "reports.json"),
     "CODEX_MCP_LIMITS": os.path.join(HERE, "limits.json"),
     "CODEX_MCP_LOG": os.path.expanduser("~/.local/state/codex-mcp/runs.jsonl"),
+    "AGY_MCP_BIN": "",
+    "AGY_MCP_MODEL": "",
+    "AGY_MCP_HIDDEN_ROOT": "/dev/shm",
 }
 
 def setting(key):
@@ -77,6 +91,10 @@ DEFAULT_SANDBOX = setting("CODEX_MCP_DEFAULT_SANDBOX")
 REPORTS_PATH = setting("CODEX_MCP_REPORTS")
 LIMITS_PATH = setting("CODEX_MCP_LIMITS")
 LOG_PATH = setting("CODEX_MCP_LOG")
+AGY_BIN = setting("AGY_MCP_BIN")  # empty: the agy tool is not offered
+AGY_MODEL = setting("AGY_MCP_MODEL")
+AGY_HIDDEN_ROOT = setting("AGY_MCP_HIDDEN_ROOT")
+AGY_HELPER_TIMEOUT = 30  # seconds for agy's own short commands: login, usage, conversations
 TIMEOUT = None  # seconds; set and checked in configure()
 SLOTS = None    # CODEX_MCP_MAX_PARALLEL: a semaphore, or a no-op for none; set in configure()
 
@@ -802,6 +820,28 @@ def tool_def():
     }
 
 
+def agy_tool_def():
+    """The agy tool: the codex tool's arguments, with what differs said."""
+    tool = tool_def()
+    props = tool["inputSchema"]["properties"]
+    props["prompt"]["description"] = "Full instructions for agy."
+    props["model"]["description"] = "%s* model override. Default: %s" % (agy.MODEL_FAMILY, AGY_MODEL)
+    props["sandbox"]["description"] = (
+        "read-only: file reading only, no shell, so it cannot run tests. workspace-write: edits "
+        "under cwd, and shell commands in agy's sandbox. Default: " + DEFAULT_SANDBOX)
+    tool["name"] = "agy"
+    tool["description"] = (
+        "Run one Google Antigravity CLI (Gemini) agent turn in a directory: a second opinion "
+        "from another model family, or a doer when Codex is at its limit. Same arguments and "
+        "JSON envelope as the codex tool: treat the message/report as a claim and check it "
+        "against `observed` and `mismatch`. observed.tool_errors lists tool calls that were "
+        "denied or failed; the run can still say ok, so read it. worktree=true runs it in a "
+        "fresh git worktree off HEAD, on an agy/ branch, for you to review and merge. A folder "
+        "whose .agents or .gemini config would run code on the host is refused. Each call is "
+        "independent (no memory). Uses the owner's Antigravity plan quota.")
+    return tool
+
+
 def send(msg):
     with _out_lock:
         sys.stdout.write(json.dumps(msg) + "\n")
@@ -1047,13 +1087,18 @@ class Turn:
     """What one agent run said and did, read from its output."""
 
     def __init__(self, message=None, errors=(), commands=(), usage=None, thread=None,
-                 unparsed=(), limited=None, until=None):
+                 unparsed=(), limited=None, until=None, tool_errors=None, host_config=None,
+                 cleanup_error=None):
         self.message = message          # the final answer, or None
         self.errors = list(errors)      # what the agent reported as failures
         self.commands = list(commands)  # {"command", "exit_code"}; a code of None is unknown
         self.usage, self.thread = usage, thread
         self.unparsed = list(unparsed)  # output lines that were not events
         self.limited, self.until = limited, until  # see usage_limit()
+        # for an agent that does not report these, None: unknown, not empty
+        self.tool_errors = tool_errors  # tool calls denied or failed
+        self.host_config = host_config  # files the run left that a later run would execute
+        self.cleanup_error = cleanup_error
 
 
 class Codex:
@@ -1061,6 +1106,7 @@ class Codex:
     every agent: worktree, snapshot, slot, cancel, report check, scope judge and log."""
     name, label = "codex", "Codex"
     spend = "chatgpt-quota (notional)"
+    env = {}
 
     def bin(self):
         return CODEX_BIN
@@ -1074,6 +1120,10 @@ class Codex:
     def set_limit(self, limited, until):
         global LIMITED, LIMITED_UNTIL
         LIMITED, LIMITED_UNTIL = limited, until
+
+    def model(self, asked):
+        """(the model to run, why it is refused)."""
+        return asked, None
 
     def check_start(self, sandbox, run_dir, env):
         """Why Codex must not be started in run_dir, or None."""
@@ -1094,14 +1144,114 @@ class Codex:
             cmd += ["--output-schema", schema_file]
         return cmd + ["--", prompt]
 
-    def read(self, out):
+    def read(self, out, stopped, sandbox, run_dir, env):
         messages, errors, commands, usage, thread, unparsed, said = read_events(out)
         limited, until = usage_limit(said)
         return Turn(messages[-1] if messages else None, errors, commands, usage, thread,
                     unparsed, limited, until)
 
 
-CODEX = Codex()
+class Agy:
+    """The same for the Antigravity CLI; agy.py says what is special about it."""
+    name, label = "agy", "agy"
+    spend = "antigravity plan quota (notional)"
+    env = agy.NO_UPDATE
+
+    def __init__(self):
+        self._limit = None, None
+
+    def bin(self):
+        return AGY_BIN
+
+    def tool(self):
+        return agy_tool_def()
+
+    def limit(self):
+        return self._limit
+
+    def set_limit(self, limited, until):
+        self._limit = limited, until
+
+    def model(self, asked):
+        model = asked if asked is not None else AGY_MODEL
+        if not isinstance(model, str) or not model.startswith(agy.MODEL_FAMILY):
+            return None, "model must be a %s* model: agy is here as a family of its own" \
+                % agy.MODEL_FAMILY
+        return model, None
+
+    def helper(self, args, env):
+        """Run one of agy's own short commands; (stdout, why it failed or None)."""
+        try:
+            p = subprocess.run([AGY_BIN] + args, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=AGY_HELPER_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return "", "agy %s: %s" % (" ".join(args[:2]), e)
+        if p.returncode != 0:
+            return p.stdout, "agy %s exited %d: %s" % (" ".join(args[:2]), p.returncode,
+                                                       p.stderr.strip()[-500:] or "(no stderr)")
+        return p.stdout, None
+
+    def repo(self, run_dir):
+        """(repo top or None, the folders a run in run_dir may read besides it). The
+        worktree's git data lives in the main repo, so git needs to read that too."""
+        top = git(run_dir, "rev-parse", "--show-toplevel")
+        if top is None:
+            return None, []
+        common = git(run_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        return top[:-1], [os.path.realpath(p[:-1]) for p in (top, common) if p]
+
+    def check_start(self, sandbox, run_dir, env):
+        real, hidden = os.path.realpath(run_dir), os.path.realpath(AGY_HIDDEN_ROOT)
+        if sandbox != "read-only" and _under(real, hidden):
+            return ("agy's sandbox puts its own files in %s, so no command can run in %s. Use "
+                    "a folder elsewhere, or read-only, which has no shell." % (hidden, run_dir))
+        top, readable = self.repo(run_dir)
+        odd = [p for p in readable if not agy.nameable(p)]
+        if odd:
+            return "a permission rule cannot name a folder with ( ) or * in it: %s" % odd[0]
+        found = agy.host_config(run_dir, top)
+        if found:
+            return ("agy would run code from these files on the host, outside its sandbox: %s. "
+                    "Move them out of the folder it runs in, or use another agent."
+                    % ", ".join(found))
+        _, error = self.helper(["login", "--status"], env)
+        if error:
+            return "agy is not ready (run `agy login` in a terminal): %s" % error
+        return None
+
+    def command(self, sandbox, run_dir, prompt, model, schema_file):
+        return agy.command(AGY_BIN, sandbox, prompt, model, schema_file, self.repo(run_dir)[1])
+
+    def read(self, out, stopped, sandbox, run_dir, env):
+        ev = agy.read_events(out)
+        errors = agy.problems(ev, sandbox, run_dir)
+        limited = until = None
+        if errors and not stopped:  # a run cut short says nothing about the quota
+            text, failed = self.helper(["usage", "--json"], env)
+            limited, until, unknown = agy.quota(text)
+            if failed or unknown:
+                errors.append("what is left of the quota is unknown: %s" % (failed or unknown))
+        cleanup_error = None
+        if ev["conversation"]:  # agy saves every run, with the code it read; keep none of ours
+            _, cleanup_error = self.helper(
+                ["conversations", "clean", "--yes", ev["conversation"]], env)
+        try:
+            host_config = agy.host_config(run_dir, self.repo(run_dir)[0])
+        except OSError as e:  # unknown (null), never none ([]); the run's result still counts
+            sys.stderr.write("warning: cannot look for agy config in %s: %s\n" % (run_dir, e))
+            host_config = None
+        return Turn(agy.answer(ev["result"]), errors, ev["commands"],
+                    (ev["result"] or {}).get("usage"), ev["conversation"], ev["unparsed"],
+                    limited, until, ev["tool_errors"], host_config, cleanup_error)
+
+
+CODEX, AGY = Codex(), Agy()
+
+
+def agents():
+    """The agents on offer, by tool name."""
+    return {a.name: a for a in ((CODEX, AGY) if AGY_BIN else (CODEX,))}
 
 
 def run_codex(args):
@@ -1130,6 +1280,9 @@ def run_agent(agent, args):
     if report_kind is not None and report_kind not in REPORTS:
         return tool_result("report must be one of %s, got %r" % (sorted(REPORTS), report_kind),
                            True)
+    model, refused = agent.model(model)
+    if refused:
+        return tool_result(refused, True)
     gated = limit_gate(agent)
     if gated:
         return tool_result(json.dumps(gated, indent=1), True)
@@ -1141,7 +1294,7 @@ def run_agent(agent, args):
         except (ValueError, RuntimeError) as e:
             return tool_result(str(e), True)
 
-    env = dict(os.environ)
+    env = dict(os.environ, **agent.env)
     bindir = os.path.dirname(agent.bin())
     if bindir:
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
@@ -1198,7 +1351,7 @@ def run_agent(agent, args):
                     error = "cancelled mid-run: the client closed the connection"
                 elif why == "timeout":
                     error = "%s timed out after %gs" % (agent.name, TIMEOUT)
-                turn = agent.read(out)
+                turn = agent.read(out, why, sandbox, run_dir, env)
                 if turn.until is not None:  # before the slot frees: the next call sees it
                     with _limit_lock:
                         known = agent.limit()[1]
@@ -1264,17 +1417,19 @@ def run_agent(agent, args):
         "report": report,
         "observed": {"commands": turn.commands, "files_changed": files, "files_basis": basis,
                      "scope_breach": scope_breach, "scope_unjudged": scope_unjudged,
-                     "scope_error": scope_error},
+                     "scope_error": scope_error, "tool_errors": turn.tool_errors,
+                     "host_config": turn.host_config},
         "mismatch": mismatch,
         "limited": turn.limited,
         "worktree": worktree,
         "run": {"exit": rc, "sandbox": sandbox, "model": model, "thread": turn.thread,
-                "usage": turn.usage, "duration_s": duration, "unparsed_lines": turn.unparsed},
+                "usage": turn.usage, "duration_s": duration, "unparsed_lines": turn.unparsed,
+                "cleanup_error": turn.cleanup_error},
         "log_error": None,
     }
     body["log_error"] = log_run({
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "host": socket.gethostname(), "cwd": cwd, "worktree": worktree, "sandbox": sandbox,
+        "agent": agent.name, "host": socket.gethostname(), "cwd": cwd, "worktree": worktree, "sandbox": sandbox,
         "model": model, "report": report_kind, "ok": body["ok"], "exit": rc,
         "error": error and error[:300],
         "limited_until": turn.limited and turn.limited["until"],
@@ -1287,12 +1442,13 @@ def run_agent(agent, args):
 
 
 def handle_call(req_id, params):
-    if params.get("name") != "codex":
+    agent = agents().get(params.get("name"))
+    if agent is None:
         send({"jsonrpc": "2.0", "id": req_id,
               "error": {"code": -32602, "message": "unknown tool: %r" % params.get("name")}})
         return
     try:
-        result = run_codex(params.get("arguments") or {})
+        result = run_agent(agent, params.get("arguments") or {})
     except Exception as e:  # report, never leave the call hanging
         result = tool_result("internal error: %r" % (e,), True)
     try:
@@ -1326,6 +1482,9 @@ def configure():
     if DEFAULT_SANDBOX not in SANDBOXES:
         problems.append("CODEX_MCP_DEFAULT_SANDBOX must be one of %s: %r"
                         % (", ".join(SANDBOXES), DEFAULT_SANDBOX))
+    if AGY_BIN and AGY.model(None)[1]:
+        problems.append("AGY_MCP_MODEL must name a %s* model when AGY_MCP_BIN is set (agy "
+                        "models lists them): %r" % (agy.MODEL_FAMILY, AGY_MODEL))
     try:
         TIMEOUT = float(setting("CODEX_MCP_TIMEOUT"))
         if TIMEOUT <= 0:
@@ -1408,7 +1567,7 @@ def serve():
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": req_id, "result": {}})
         elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [tool_def()]}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [a.tool() for a in agents().values()]}})
         elif method == "tools/call":
             t = threading.Thread(target=handle_call, args=(req_id, req.get("params") or {}),
                                  daemon=True)
