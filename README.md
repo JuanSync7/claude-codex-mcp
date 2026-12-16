@@ -157,14 +157,18 @@ What differs from `codex`:
 |---|---|
 | `model` | Only `gemini-*`. `agy` also runs other vendors' models, and a reviewer from the author's own family is no second opinion. |
 | `sandbox: "read-only"` | Reads files; no edits and no shell, so it cannot run tests. The shell goes too because `agy` uses `sed` where its edit tool is denied. |
-| `sandbox: "workspace-write"` | Edits under `cwd`, and runs commands in `agy`'s terminal sandbox: no network, most of the home folder hidden, `.git` read-only, so it cannot commit. `/tmp` and some caches (pip, uv, go-build) stay writable, and changes there are not in `files_changed`. A run whose sandbox turns out to be off is an error; `agy` then denies its commands. |
-| Refused folders | One with files that `agy` would run on the host, outside its sandbox: anything in `.agents` (or `.agent`, `_agents`, `_agent`) other than rules and skills, such as `hooks.json` and `mcp_config.json`, or a `.gemini/config.json`, from `cwd` up to the repo top. With `workspace-write`, also one under `AGY_MCP_HIDDEN_ROOT`, where its shell cannot start. |
+| `sandbox: "workspace-write"` | Edits under `cwd`, and runs commands in `agy`'s terminal sandbox: no network, most of the home folder hidden, `.git` read-only for the shell and the edit tool, so it cannot commit. `/tmp` and some caches (pip, uv, go-build) stay writable, and changes there are not in `files_changed`. A run whose sandbox turns out to be off is an error; `agy` then denies its commands. |
+| Refused folders | One with files that `agy` would run on the host, outside its sandbox: anything in `.agents` (or `.agent`, `_agents`, `_agent`) other than rules and skills, such as `hooks.json` and `mcp_config.json`, or a `.gemini/config.json`, from `cwd` up to the repo top. Also a repo that git and `agy` would see differently (a broken `.git`, or a `core.worktree` pointing elsewhere). With `workspace-write`, also a folder under `/tmp` or `/dev/shm` (`AGY_MCP_REFUSED_ROOTS`): its edit tool may write anywhere under `/tmp`, the repo's `.git/config` included, and its shell cannot start under `/dev/shm`. |
 | `observed.commands` | `exit_code` is `null` when `agy` did not say. Work done by subagents may not be listed; `files_changed` still shows what it changed. |
 | `observed.tool_errors` | Tool calls that failed or were denied. `agy` ends such a run as a success, so `ok` can be true with entries here. `null` for `codex`, which does not report them. |
-| `observed.host_config` | Files of the refused kind that are there after the run, ignored ones included. The run could not have started with them, so the run made them; check them before you merge. `null` when unknown, and for `codex`. |
+| `observed.host_config` | Files of the refused kind that are there after the run, ignored ones included, and a `.git` the run made in `cwd`. They were not there at the start, so the run (or another writer in a shared tree) made them; check them before you merge. A `workspace-write` review that leaves any is void. `null` when unknown, and for `codex`. |
 | `limited` | Read from `agy usage --json` after a failed run, with the reset time of the last used-up Gemini quota. If the quota cannot be read, `error` says so. Its gate is separate from Codex's. |
 | `run.cleanup_error` | `agy` saves every conversation. The server deletes its own afterwards; this says why it could not, else `null`. `agy`'s own delete leaves a short transcript under `~/.gemini/antigravity-cli/brain/`. |
 | Branch, spend | Worktrees are on `agy/<name>` under `agy-worktrees`. Spend is the owner's Antigravity plan quota (notional); paid overage credits are switched off for every run. |
+
+The folder's config is checked just before `agy` starts, so a run that waited for a slot does not
+start on what the one before it left. Calls that run at the same time in one shared tree can still
+slip past that check; give each its own with `worktree: true`.
 
 The server sets every `agy` setting that decides what a run may do, so your own
 `settings.json` cannot widen it. Your own global hooks and MCP servers (`~/.gemini/config`)
@@ -223,8 +227,8 @@ anything is changed. Each optional key that is left out prints a `[using default
 
 The server also reads `CODEX_MCP_REPORTS` (the report schemas; by default `reports.json`
 beside it), `CODEX_MCP_LIMITS` (by default `limits.json` beside it) and
-`AGY_MCP_HIDDEN_ROOT` (by default `/dev/shm`, the folder `agy`'s sandbox keeps its own files
-in). The installer sets none of them. `limits.json` says how Codex words the usage limit, which it gives only as free
+`AGY_MCP_REFUSED_ROOTS` (folders, separated by `:`, under which `agy` may not edit; by default
+`/dev/shm:/tmp`). The installer sets none of them. `limits.json` says how Codex words the usage limit, which it gives only as free
 text: `match` finds the message, `reset_at` captures the reset time (one group) and
 `reset_format` reads it with `strptime`. Codex gives a clock time with no date, so a time
 already past today means tomorrow, and a time the clock skips or repeats on a clock change

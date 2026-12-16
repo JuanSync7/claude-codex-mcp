@@ -7,6 +7,9 @@ Pure functions: server.py runs the processes. What shapes them, each seen on agy
 - Denying the edit tool leaves the shell able to edit, so read-only denies both.
 - Where the host has no user namespaces, agy turns its sandbox off without an error; the
   permission mode in the init event is the sign.
+- Its edit tool may write anywhere under /tmp, so there a run could change the .git of the
+  repo it works on, whose config git runs on the host. Such folders are refused for editing
+  runs (AGY_MCP_REFUSED_ROOTS), and .git is denied everywhere.
 - A tool call that needs approval is denied, the run goes on, and agy exits 0 with status
   SUCCESS, so denials are read from the events.
 """
@@ -18,7 +21,9 @@ import re
 
 MODEL_FAMILY = "gemini-"  # agy also sells other vendors' models; see routing.md, reviewers
 SANDBOXED = "proceed-in-sandbox"  # the permission mode, in and out: no shell without a sandbox
-NO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}  # else a run may replace the binary
+# No self-update: a run would replace the binary. TMPDIR, which agy may write all of, is
+# held to a folder the refused roots cover.
+ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1", "TMPDIR": "/tmp"}
 
 # Folders agy reads customizations from, and the entries in them that are only text for the
 # model. Everything else is taken to run code on the host, so a new kind is refused too.
@@ -29,11 +34,22 @@ REPO_CONFIG = os.path.join(".gemini", "config.json")  # sets environment variabl
 _EXIT = re.compile(r"Command exited with code (-?\d+)\.(?:\n|$)")  # agy gives it only as text
 
 
-def host_config(run_dir, top):
+def repo_root(run_dir):
+    """The nearest folder from run_dir up that holds a repo, or None. Found as agy finds it,
+    by the .git or .jj entry, and not by asking git: where git fails, agy still looks."""
+    folder = os.path.realpath(run_dir)
+    while not any(os.path.lexists(os.path.join(folder, d)) for d in (".git", ".jj")):
+        if folder == os.path.dirname(folder):
+            return None
+        folder = os.path.dirname(folder)
+    return folder
+
+
+def host_config(run_dir):
     """Paths agy would load that can run code outside its sandbox: in run_dir and each
-    parent up to the repo top (run_dir alone when top is None)."""
+    parent up to the repo root (run_dir alone outside a repo)."""
     found, folder = [], os.path.realpath(run_dir)
-    last = os.path.realpath(top) if top else folder
+    last = repo_root(run_dir) or folder
     while True:
         for name in CONFIG_DIRS:
             path = os.path.join(folder, name)
@@ -44,7 +60,7 @@ def host_config(run_dir, top):
                 found.append(path)
         if os.path.lexists(os.path.join(folder, REPO_CONFIG)):
             found.append(os.path.join(folder, REPO_CONFIG))
-        if folder == last or folder == os.path.dirname(folder):
+        if folder == last:
             return found
         folder = os.path.dirname(folder)
 
@@ -54,22 +70,25 @@ def nameable(path):
     return not set(path) & set("()*")
 
 
-def settings(sandbox, readable):
+def settings(sandbox, readable, protected):
     """The settings for one run. Every key that decides what a run may do or spend is set,
-    so the user's own settings.json cannot widen it."""
+    so the user's own settings.json cannot widen it. readable and protected (from writing)
+    are folders and files besides what agy allows and denies by itself."""
     deny = ["mcp(*)", "read_url(*)", "execute_url(*)"]
     if sandbox == "read-only":
         deny += ["write_file(*)", "command(*)"]
+    else:
+        deny += ["write_file(%s)" % p for p in protected]
     return {"agentMode": "accept-edits", "toolPermission": SANDBOXED,
             "enableTerminalSandbox": True, "allowNonWorkspaceAccess": False,
             "useG1Credits": False, "modelProvider": "",
             "permissions": {"allow": ["read_file(%s)" % p for p in readable], "deny": deny}}
 
 
-def command(binary, sandbox, prompt, model, schema_file, readable):
+def command(binary, sandbox, prompt, model, schema_file, readable, protected):
     cmd = [binary, "--model", model, "--output-format", "stream-json", "--mode", "accept-edits",
            "--sandbox", "--disable-slash-commands",
-           "--settings", json.dumps(settings(sandbox, readable))]
+           "--settings", json.dumps(settings(sandbox, readable, protected))]
     if schema_file:
         cmd += ["--json-schema", schema_file]
     return cmd + ["--print=" + prompt]  # one word, so a prompt starting with - is no option

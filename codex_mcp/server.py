@@ -35,8 +35,8 @@ Config (environment, set in the MCP entry):
                                its directory must exist - `make install` makes it)
     AGY_MCP_BIN                agy executable; the agy tool is offered only when this is set
     AGY_MCP_MODEL              the gemini-* model agy runs (needed with AGY_MCP_BIN)
-    AGY_MCP_HIDDEN_ROOT        the folder agy's sandbox uses for itself, where its shell
-                               cannot run (default /dev/shm)
+    AGY_MCP_REFUSED_ROOTS      folders under which agy may not run with workspace-write,
+                               separated by : (default /dev/shm:/tmp; agy.py says why)
 
 The second tool, `agy`, runs the Antigravity CLI the same way (agy.py); the timeout, the
 slots, the default sandbox, the reports and the log are shared.
@@ -78,7 +78,7 @@ DEFAULTS = {
     "CODEX_MCP_LOG": os.path.expanduser("~/.local/state/codex-mcp/runs.jsonl"),
     "AGY_MCP_BIN": "",
     "AGY_MCP_MODEL": "",
-    "AGY_MCP_HIDDEN_ROOT": "/dev/shm",
+    "AGY_MCP_REFUSED_ROOTS": os.pathsep.join(("/dev/shm", "/tmp")),
 }
 
 def setting(key):
@@ -93,7 +93,7 @@ LIMITS_PATH = setting("CODEX_MCP_LIMITS")
 LOG_PATH = setting("CODEX_MCP_LOG")
 AGY_BIN = setting("AGY_MCP_BIN")  # empty: the agy tool is not offered
 AGY_MODEL = setting("AGY_MCP_MODEL")
-AGY_HIDDEN_ROOT = setting("AGY_MCP_HIDDEN_ROOT")
+AGY_REFUSED_ROOTS = [p for p in setting("AGY_MCP_REFUSED_ROOTS").split(os.pathsep) if p]
 AGY_HELPER_TIMEOUT = 30  # seconds for agy's own short commands: login, usage, conversations
 TIMEOUT = None  # seconds; set and checked in configure()
 SLOTS = None    # CODEX_MCP_MAX_PARALLEL: a semaphore, or a no-op for none; set in configure()
@@ -853,8 +853,9 @@ def tool_result(text, is_error=False):
 
 
 def git(cwd, *args):
-    """stdout of a git command, or None if it fails (e.g. not a repo)."""
-    p = subprocess.run(["git", "-C", cwd] + list(args), stdin=subprocess.DEVNULL,
+    """stdout of a git command, or None if it fails (e.g. not a repo). fsmonitor is off
+    because it is a program named in the repo's config, which an agent may have written."""
+    p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", cwd] + list(args), stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return p.stdout.decode("utf-8", "surrogateescape") if p.returncode == 0 else None
 
@@ -910,8 +911,10 @@ class NotStarted(Exception):
     """cmd could not be started: no process exists, so nothing it could have touched."""
 
 
-def run_tracked(cmd, cwd, env):
-    """Run cmd in its own process group where a cancel can kill it.
+def run_tracked(cmd, cwd, env, timeout=None, after_cancel=False):
+    """Run cmd in its own process group where a cancel can kill it, for at most `timeout`
+    seconds (default TIMEOUT). after_cancel lets it run although the cancel has come, for
+    cleaning up after a run that the cancel ended.
 
     Returns (returncode, stdout, stderr, why): why is "timeout", "cancelled" or None.
     Raises NotStarted when cmd cannot start; any other error means it did start.
@@ -924,11 +927,11 @@ def run_tracked(cmd, cwd, env):
         raise NotStarted(e)
     with _calls_lock:
         _running[proc.pid] = proc
-    if CANCEL.is_set():  # the cancel ran before the process was registered
+    if CANCEL.is_set() and not after_cancel:  # it came before the process was registered
         kill_running()
     why = None
     try:
-        out, err = proc.communicate(timeout=TIMEOUT)
+        out, err = proc.communicate(timeout=TIMEOUT if timeout is None else timeout)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         out, err = proc.communicate()
@@ -1107,6 +1110,7 @@ class Codex:
     name, label = "codex", "Codex"
     spend = "chatgpt-quota (notional)"
     env = {}
+    reports_host_config = False
 
     def bin(self):
         return CODEX_BIN
@@ -1124,6 +1128,11 @@ class Codex:
     def model(self, asked):
         """(the model to run, why it is refused)."""
         return asked, None
+
+    def check_folder(self, run_dir):
+        """Why the agent must not start on what is in run_dir, or None. Asked last, in the
+        slot: while this call waited for it, another run may have changed the folder."""
+        return None
 
     def check_start(self, sandbox, run_dir, env):
         """Why Codex must not be started in run_dir, or None."""
@@ -1144,7 +1153,7 @@ class Codex:
             cmd += ["--output-schema", schema_file]
         return cmd + ["--", prompt]
 
-    def read(self, out, stopped, sandbox, run_dir, env):
+    def read(self, out, stopped, sandbox, run_dir, top, env):
         messages, errors, commands, usage, thread, unparsed, said = read_events(out)
         limited, until = usage_limit(said)
         return Turn(messages[-1] if messages else None, errors, commands, usage, thread,
@@ -1155,7 +1164,8 @@ class Agy:
     """The same for the Antigravity CLI; agy.py says what is special about it."""
     name, label = "agy", "agy"
     spend = "antigravity plan quota (notional)"
-    env = agy.NO_UPDATE
+    env = agy.ENV
+    reports_host_config = True
 
     def __init__(self):
         self._limit = None, None
@@ -1179,65 +1189,92 @@ class Agy:
                 % agy.MODEL_FAMILY
         return model, None
 
-    def helper(self, args, env):
+    def helper(self, args, run_dir, env, after_cancel=False):
         """Run one of agy's own short commands; (stdout, why it failed or None)."""
+        what = "agy " + " ".join(args[:2])
+        late = after_cancel and CANCEL.is_set()  # then leave the call time to log itself
+        limit = min(AGY_HELPER_TIMEOUT, CANCEL_GRACE / 2) if late else AGY_HELPER_TIMEOUT
         try:
-            p = subprocess.run([AGY_BIN] + args, env=env, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               universal_newlines=True, timeout=AGY_HELPER_TIMEOUT)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return "", "agy %s: %s" % (" ".join(args[:2]), e)
-        if p.returncode != 0:
-            return p.stdout, "agy %s exited %d: %s" % (" ".join(args[:2]), p.returncode,
-                                                       p.stderr.strip()[-500:] or "(no stderr)")
-        return p.stdout, None
+            rc, out, err, why = run_tracked([AGY_BIN] + args, run_dir, env, limit, late)
+        except NotStarted as e:
+            return "", "%s: %s" % (what, e)
+        if why == "cancelled":
+            return out, what + " was cancelled: the client closed the connection"
+        if why == "timeout":
+            return out, "%s timed out after %gs" % (what, limit)
+        if rc != 0:
+            return out, "%s exited %d: %s" % (what, rc, err.strip()[-500:] or "(no stderr)")
+        return out, None
 
     def repo(self, run_dir):
-        """(repo top or None, the folders a run in run_dir may read besides it). The
-        worktree's git data lives in the main repo, so git needs to read that too."""
-        top = git(run_dir, "rev-parse", "--show-toplevel")
-        if top is None:
-            return None, []
-        common = git(run_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        return top[:-1], [os.path.realpath(p[:-1]) for p in (top, common) if p]
+        """(readable, protected, error) for settings() in agy.py: the repo around run_dir and
+        its git data, which for a worktree is in the main repo. An error when git does not see
+        the repo agy will see: a config or a .git file can point git at any folder."""
+        root = agy.repo_root(run_dir)
+        if root is None:
+            return [], [], None
+        paths = [git(run_dir, "rev-parse", "--path-format=absolute", option)
+                 for option in ("--show-toplevel", "--absolute-git-dir", "--git-common-dir")]
+        if None in paths:
+            return [], [], "git cannot read the repo in %s" % root
+        top, gitdir, common = [os.path.realpath(p[:-1]) for p in paths]
+        if top != root or not _under(gitdir, common):
+            return [], [], ("git takes %s for the repo of %s, with its data in %s; agy would take "
+                            "%s" % (top, run_dir, gitdir, root))
+        dot_git = os.path.join(root, ".git")
+        protected = [dot_git]
+        if common != dot_git:  # a worktree: it may be inside common, so not all of that
+            protected += [os.path.join(common, name) for name in ("config", "hooks")]
+        return [root, common], protected, None
+
+    def check_folder(self, run_dir):
+        found = agy.host_config(run_dir)
+        if not found:
+            return None
+        return ("agy would run code from these files on the host, outside its sandbox: %s. "
+                "Move them out of the folder it runs in, or use another agent."
+                % ", ".join(found))
 
     def check_start(self, sandbox, run_dir, env):
-        real, hidden = os.path.realpath(run_dir), os.path.realpath(AGY_HIDDEN_ROOT)
-        if sandbox != "read-only" and _under(real, hidden):
-            return ("agy's sandbox puts its own files in %s, so no command can run in %s. Use "
-                    "a folder elsewhere, or read-only, which has no shell." % (hidden, run_dir))
-        top, readable = self.repo(run_dir)
-        odd = [p for p in readable if not agy.nameable(p)]
+        for root in AGY_REFUSED_ROOTS:
+            if sandbox != "read-only" and _under(os.path.realpath(run_dir), os.path.realpath(root)):
+                return ("agy's sandbox does not guard folders under %s, so it may not edit in %s. "
+                        "Use a folder elsewhere, or read-only." % (root, run_dir))
+        readable, protected, error = self.repo(run_dir)
+        if error:
+            return error
+        odd = [p for p in readable + protected if not agy.nameable(p)]
         if odd:
             return "a permission rule cannot name a folder with ( ) or * in it: %s" % odd[0]
-        found = agy.host_config(run_dir, top)
-        if found:
-            return ("agy would run code from these files on the host, outside its sandbox: %s. "
-                    "Move them out of the folder it runs in, or use another agent."
-                    % ", ".join(found))
-        _, error = self.helper(["login", "--status"], env)
+        _, error = self.helper(["login", "--status"], run_dir, env)
         if error:
             return "agy is not ready (run `agy login` in a terminal): %s" % error
         return None
 
     def command(self, sandbox, run_dir, prompt, model, schema_file):
-        return agy.command(AGY_BIN, sandbox, prompt, model, schema_file, self.repo(run_dir)[1])
+        readable, protected, _ = self.repo(run_dir)  # check_start refused an error
+        return agy.command(AGY_BIN, sandbox, prompt, model, schema_file, readable, protected)
 
-    def read(self, out, stopped, sandbox, run_dir, env):
+    def read(self, out, stopped, sandbox, run_dir, top, env):
         ev = agy.read_events(out)
         errors = agy.problems(ev, sandbox, run_dir)
         limited = until = None
         if errors and not stopped:  # a run cut short says nothing about the quota
-            text, failed = self.helper(["usage", "--json"], env)
+            text, failed = self.helper(["usage", "--json"], run_dir, env)
             limited, until, unknown = agy.quota(text)
             if failed or unknown:
                 errors.append("what is left of the quota is unknown: %s" % (failed or unknown))
         cleanup_error = None
         if ev["conversation"]:  # agy saves every run, with the code it read; keep none of ours
             _, cleanup_error = self.helper(
-                ["conversations", "clean", "--yes", ev["conversation"]], env)
+                ["conversations", "clean", "--yes", ev["conversation"]], run_dir, env,
+                after_cancel=True)
         try:
-            host_config = agy.host_config(run_dir, self.repo(run_dir)[0])
+            host_config = agy.host_config(run_dir)
+            made = os.path.join(os.path.realpath(run_dir), ".git")
+            if os.path.lexists(made) and (top is None or os.path.realpath(top)
+                                          != os.path.realpath(run_dir)):
+                host_config.append(made)  # a repo of the run's own, with a config git would run
         except OSError as e:  # unknown (null), never none ([]); the run's result still counts
             sys.stderr.write("warning: cannot look for agy config in %s: %s\n" % (run_dir, e))
             host_config = None
@@ -1342,6 +1379,9 @@ def run_agent(agent, args):
                 gated = limit_gate(agent)  # another call may have hit the limit meanwhile
                 if gated:
                     return refuse(gated["error"], gated)
+                error = agent.check_folder(run_dir)
+                if error:
+                    return refuse(error)
                 started = True
                 try:
                     rc, out, err, why = run_tracked(cmd, run_dir, env)
@@ -1351,7 +1391,7 @@ def run_agent(agent, args):
                     error = "cancelled mid-run: the client closed the connection"
                 elif why == "timeout":
                     error = "%s timed out after %gs" % (agent.name, TIMEOUT)
-                turn = agent.read(out, why, sandbox, run_dir, env)
+                turn = agent.read(out, why, sandbox, run_dir, top, env)
                 if turn.until is not None:  # before the slot frees: the next call sees it
                     with _limit_lock:
                         known = agent.limit()[1]
@@ -1400,6 +1440,9 @@ def run_agent(agent, args):
         elif files is None and sandbox != "read-only":
             error = ("review void: the %s sandbox could write and the files changed are "
                      "unknown (%s)" % (sandbox, basis))
+        elif agent.reports_host_config and sandbox != "read-only" and turn.host_config != []:
+            error = ("review void: the run left files that agy would run on the host, or they "
+                     "could not be looked for; see observed.host_config")
 
     # the worktree's top is the root, so a run started in a subfolder of it may read its siblings
     scope_error = None

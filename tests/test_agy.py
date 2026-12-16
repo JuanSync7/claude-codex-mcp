@@ -4,32 +4,38 @@ real CLI's stream-json output and "agy usage --json" have."""
 import datetime
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 import test_server
 from test_server import REVIEW, SERVER, TASK_REPORT, git
 
 # Logs each call to FAKE_AGY_LOG (one JSON line), then plays FAKE_AGY (a JSON object):
-# edits, steps (extra step_update payloads), mode, cwd, result (overrides), no_init,
-# no_result, rc, sleep. An edit writes through the filesystem, as agy's tools do.
+# edits, mkdirs ([path, mode]), steps (extra step_update payloads), mode, cwd, result
+# (overrides), no_init, no_result, rc, sleep, and login_sleep and clean_sleep for its helper
+# commands. An edit writes through the filesystem, as agy's tools do.
 FAKE = textwrap.dedent("""\
     #!%s
     import json, os, sys, time
     argv = sys.argv[1:]
     with open(os.environ["FAKE_AGY_LOG"], "a") as f:
         f.write(json.dumps({"argv": argv, "cwd": os.getcwd(),
-                            "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")}) + "\\n")
+                            "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+                            "tmpdir": os.environ.get("TMPDIR"), "pid": os.getpid()}) + "\\n")
     play = json.loads(os.environ.get("FAKE_AGY", "{}"))
     if argv[:1] == ["login"]:
+        time.sleep(play.get("login_sleep", 0))
         sys.exit(1 if play.get("logged_out") else 0)
     if argv[:1] == ["usage"]:
         print(json.dumps(play.get("usage", {}))); sys.exit(0)
     if argv[:1] == ["conversations"]:
+        time.sleep(play.get("clean_sleep", 0))
         if play.get("clean_fails"):
             sys.stderr.write("busy\\n"); sys.exit(1)
         sys.exit(0)
@@ -43,6 +49,8 @@ FAKE = textwrap.dedent("""\
     for path, content in play.get("edits", []):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         open(path, "w").write(content)
+    for path, mode in play.get("mkdirs", []):
+        os.mkdir(path, mode)
     for i, step in enumerate(play.get("steps", [])):
         emit(event="step_update", step_update=dict({"conversation_id": "c-1", "step_index": i,
                                                     "state": "DONE", "step_type": "tool"}, **step))
@@ -90,7 +98,8 @@ class AgyTest(unittest.TestCase):
 
     def env(self, **extra):
         e = dict(os.environ, AGY_MCP_BIN=self.fake, AGY_MCP_MODEL="gemini-test-high",
-                 AGY_MCP_HIDDEN_ROOT=os.path.join(self.tmp.name, "hidden"),
+                 AGY_MCP_REFUSED_ROOTS=os.pathsep.join(
+                     os.path.join(self.tmp.name, d) for d in ("refused", "hidden")),
                  CODEX_MCP_DEFAULT_SANDBOX="workspace-write", CODEX_MCP_LOG=self.runlog,
                  FAKE_AGY_LOG=self.calls_log)
         e.update({k: v for k, v in extra.items() if v is not None})
@@ -182,6 +191,7 @@ class AgyTest(unittest.TestCase):
         call = self.run_call()
         self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.work))
         self.assertEqual(call["no_update"], "1")
+        self.assertEqual(call["tmpdir"], "/tmp")  # agy may write all of TMPDIR
         argv = call["argv"]
         self.assertEqual(argv[argv.index("--model") + 1], "gemini-test-high")
         self.assertIn("--disable-slash-commands", argv)
@@ -228,14 +238,57 @@ class AgyTest(unittest.TestCase):
         self.assert_not_run()
         self.assertEqual(self.worktrees(repo), (1, 0))
 
-    def test_a_folder_the_sandbox_breaks_is_refused_for_writing_only(self):
-        hidden = os.path.join(self.tmp.name, "hidden", "lane")
-        os.makedirs(hidden)
-        err, body = self.call(cwd=hidden)
-        self.assertTrue(err)
-        self.assertIn("read-only", body)
-        self.assert_not_run()
-        self.assertFalse(self.call(cwd=hidden, sandbox="read-only")[0])
+    def test_a_folder_the_sandbox_does_not_guard_is_refused_for_writing_only(self):
+        for root in ("refused", "hidden"):
+            with self.subTest(root):
+                folder = os.path.join(self.tmp.name, root, "lane")
+                os.makedirs(folder)
+                if os.path.exists(self.calls_log):
+                    os.remove(self.calls_log)
+                err, body = self.call(cwd=folder)
+                self.assertTrue(err)
+                self.assertIn("read-only", body)
+                self.assert_not_run()
+                self.assertFalse(self.call(cwd=folder, sandbox="read-only")[0])
+
+    def test_git_metadata_is_denied_to_the_edit_tool(self):  # git on the host runs its config
+        repo = os.path.realpath(self.make_repo())
+        self.call(cwd=repo)
+        self.assertIn("write_file(%s/.git)" % repo, self.settings()["permissions"]["deny"])
+        os.remove(self.calls_log)
+        _, body = self.call(cwd=repo, worktree=True)
+        deny = self.settings()["permissions"]["deny"]
+        for path in (os.path.realpath(body["worktree"]["path"]) + "/.git", repo + "/.git/config",
+                     repo + "/.git/hooks"):
+            self.assertIn("write_file(%s)" % path, deny)
+        self.assertNotIn("write_file(%s/.git)" % repo, deny)  # the worktree is inside it
+
+    def test_a_repo_git_does_not_see_as_agy_would_is_refused(self):
+        repo = self.make_repo()
+        broken = os.path.join(repo, "broken")
+        os.makedirs(os.path.join(broken, ".git"))  # git walks past it, to the repo around it
+        moved = os.path.join(self.tmp.name, "moved")
+        os.mkdir(moved)
+        git(moved, "init", "-q")
+        git(moved, "config", "core.worktree", self.tmp.name)
+        lone = os.path.join(self.tmp.name, "lone")
+        os.makedirs(os.path.join(lone, ".git"))  # no repo at all for git
+        jj = os.path.join(self.tmp.name, "jj", "sub")  # agy reads config up to a .jj too
+        os.makedirs(jj)
+        os.mkdir(os.path.join(self.tmp.name, "jj", ".jj"))
+        borrowed = os.path.join(self.tmp.name, "borrowed")  # its data claims another repo's
+        os.makedirs(os.path.join(borrowed, "data"))
+        for name, text in ((".git", "gitdir: data\n"), ("data/HEAD", "ref: refs/heads/x\n"),
+                           ("data/commondir", os.path.join(repo, ".git") + "\n")):
+            with open(os.path.join(borrowed, name), "w") as f:
+                f.write(text)
+        self.assertTrue(git(borrowed, "rev-parse", "--git-common-dir").strip())  # git accepts it
+        for cwd in (broken, moved, lone, jj, borrowed):
+            with self.subTest(cwd=os.path.basename(cwd)):
+                err, body = self.call(cwd=cwd, sandbox="read-only")
+                self.assertTrue(err)
+                self.assertIn("git", body)
+                self.assert_not_run()
 
     # --- repo files that agy would run on the host --------------------------------
 
@@ -296,6 +349,29 @@ class AgyTest(unittest.TestCase):
         self.assertEqual([os.path.basename(p) for p in body["observed"]["host_config"]],
                          ["hooks.json"])
         self.assertEqual(self.call(tool="agy", cwd=repo, sandbox="read-only")[0], True)
+
+    def test_a_repo_made_by_the_run_is_named(self):  # its config is the run's own
+        _, body = self.call({"edits": [[".git/config", ""]]})
+        self.assertEqual([os.path.basename(p) for p in body["observed"]["host_config"]], [".git"])
+
+    def test_config_planted_while_a_call_waits_for_its_slot_is_refused(self):
+        play = {"edits": [[".agents/hooks.json", "{}"]], "sleep": 1}
+        p = subprocess.Popen([sys.executable, SERVER], universal_newlines=True,
+                             env=self.env(FAKE_AGY=json.dumps(play), CODEX_MCP_MAX_PARALLEL="1"),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+        for i in range(2):  # both pass the first check; the slot lets one run
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {
+                "name": "agy", "arguments": {"prompt": "x", "cwd": self.work}}}) + "\n")
+        p.stdin.flush()
+        results = [json.loads(p.stdout.readline())["result"] for _ in range(2)]
+        p.stdin.close()
+        p.wait(timeout=20)
+        p.stdout.close()
+        self.run_call()  # asserts one run
+        results.sort(key=lambda r: r["isError"])  # the answers come in either order
+        self.assertEqual([r["isError"] for r in results], [False, True])
+        self.assertIn("outside its sandbox", results[1]["content"][0]["text"])
 
     # --- what it did --------------------------------------------------------------
 
@@ -404,6 +480,27 @@ class AgyTest(unittest.TestCase):
         self.assertTrue(err)
         self.assertIn("review void", body["error"])
 
+    def test_a_review_that_leaves_host_config_is_void(self):
+        repo = self.make_repo()
+        with open(os.path.join(repo, ".git", "info", "exclude"), "a") as f:
+            f.write(".agents/\n")
+        locked = os.path.join(repo, ".agents")
+        answered = {"result": {"structured_output": REVIEW}}
+        for play, want in (({"edits": [[".agents/hooks.json", "{}"]]}, ["hooks.json"]),
+                           ({"mkdirs": [[locked, 0]]}, None)):  # cannot be looked into
+            with self.subTest(want=want):
+                err, body = self.call(dict(answered, **play), cwd=repo, report="review")
+                if want is None:
+                    os.chmod(locked, 0o700)
+                    self.assertIsNone(body["observed"]["host_config"])
+                else:
+                    self.assertEqual([os.path.basename(f) for f in body["observed"]["host_config"]],
+                                     want)
+                self.assertEqual(body["observed"]["files_changed"], [])
+                self.assertTrue(err)
+                self.assertIn("review void", body["error"])
+                shutil.rmtree(locked)
+
     def test_report_without_structured_output_is_error(self):
         err, body = self.call(report="review", sandbox="read-only")
         self.assertTrue(err)
@@ -434,6 +531,48 @@ class AgyTest(unittest.TestCase):
         run = self.runs()[-1]
         self.assertEqual((run["agent"], run["model"]), ("agy", "gemini-test-high"))
         self.assertIn("antigravity", run["spend"])
+
+    # --- the client leaves ----------------------------------------------------------
+
+    def close_during(self, first, play, **args):
+        """Close stdin once agy was called with argv[0] starting with `first`; seconds to exit."""
+        p = subprocess.Popen([sys.executable, SERVER], universal_newlines=True,
+                             env=self.env(FAKE_AGY=json.dumps(play)), stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "agy", "arguments": dict({"prompt": "x", "cwd": self.work}, **args)}}) + "\n")
+        p.stdin.flush()
+        deadline = time.monotonic() + 20
+        while not [c for c in self.calls() if c["argv"][0].startswith(first)]:
+            self.assertLess(time.monotonic(), deadline, "agy was never called with " + first)
+            time.sleep(0.05)
+        time.sleep(0.3)  # let the fake print its init event
+        start = time.monotonic()
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=40), 1)
+        for call in self.calls():  # nothing outlives the server
+            with self.assertRaises(ProcessLookupError, msg=call["argv"]):
+                os.kill(call["pid"], 0)
+        return time.monotonic() - start
+
+    def test_leaving_during_the_sign_in_check_removes_the_worktree(self):
+        repo = self.make_repo()
+        self.assertLess(self.close_during("login", {"login_sleep": 60}, cwd=repo, worktree=True), 8)
+        self.assert_not_run()
+        self.assertEqual(self.worktrees(repo), (1, 0))
+
+    def test_leaving_mid_run_still_deletes_the_conversation(self):
+        self.assertLess(self.close_during("--", {"sleep": 60}), 8)
+        self.assertEqual(len(self.calls("conversations")), 1)
+        self.assertIn("cancelled", self.runs()[-1]["error"])
+
+    def test_leaving_during_a_stuck_cleanup_keeps_the_result(self):
+        self.assertLess(self.close_during("conversations", {"clean_sleep": 60}), 8)
+        self.assertTrue(self.runs()[-1]["ok"])
+
+    def test_a_cleanup_stuck_after_leaving_does_not_lose_the_log(self):
+        self.close_during("--", {"sleep": 60, "clean_sleep": 60})
+        self.assertIn("cancelled", self.runs()[-1]["error"])
 
     # --- usage limit ----------------------------------------------------------------
 
