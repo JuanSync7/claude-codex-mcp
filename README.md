@@ -177,7 +177,8 @@ data `agy` cannot reach. It is refused:
 - when the git data lies among the repo's files, other than in `.git`;
 - in a repo with submodules, because `git status` goes into each one with that one's config;
 - when the repo's own git config includes any other file, or any git config in use sets a filter
-  other than git-lfs's, because `git status` runs filters. Includes in your global config are fine
+  other than git-lfs's, or a git-lfs setting that can name a program, because `git status`
+  runs these. Includes in your global config are fine
   unless they, or that config itself, lie in the repo or under the folders above.
 
 This covers the git commands the server runs itself; they also run no hooks. Your own `git commit`

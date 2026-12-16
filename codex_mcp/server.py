@@ -96,6 +96,7 @@ AGY_MODEL = setting("AGY_MCP_MODEL")
 AGY_REFUSED_ROOTS = [p for p in setting("AGY_MCP_REFUSED_ROOTS").split(os.pathsep) if p]
 LFS_FILTERS = ("git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs smudge --skip -- %f",
                "git-lfs filter-process", "git-lfs filter-process --skip")
+LFS_KEYS = (".repositoryformatversion", ".url", ".pushurl", ".access", ".locksverify")
 AGY_HELPER_TIMEOUT = 30  # seconds for agy's own short commands: login, usage, conversations
 TIMEOUT = None  # seconds; set and checked in configure()
 SLOTS = None    # CODEX_MCP_MAX_PARALLEL: a semaphore, or a no-op for none; set in configure()
@@ -1236,7 +1237,8 @@ class Agy:
         if None in paths:
             return None, None, None, "git cannot read the repo in %s" % root
         top, gitdir, common = [os.path.realpath(p[:-1]) for p in paths]
-        if top != root or not _under(gitdir, common):
+        if top != root or gitdir != common and os.path.dirname(gitdir) != os.path.join(
+                common, "worktrees"):  # the only two places git itself puts it
             return None, None, None, (
                 "git takes %s for the repo of %s, with its data in %s; agy would take %s"
                 % (top, run_dir, gitdir, root))
@@ -1274,21 +1276,26 @@ class Agy:
         if listed is None:
             return "git (2.26 or newer) cannot list the config of %s" % root
         writable = [root] + AGY_REFUSED_ROOTS
+        mine = os.environ.get("GIT_CONFIG_GLOBAL")  # the files may be absent, so not listed
+        for path in [mine] if mine else [
+                os.path.expanduser("~/.gitconfig"),
+                os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                             "git", "config")]:
+            if _reaches(os.path.join(root, path), writable):
+                return "git reads its config from %s" % path
         fields = listed.split("\0")
         for scope, origin, entry in zip(fields[::3], fields[1::3], fields[2::3]):
             key, _, value = entry.partition("\n")
             why = "its git config has %s = %s" % (key, value)
-            source = origin[len("file:"):] if origin.startswith("file:") else None
-            if scope not in ("local", "worktree") and source is not None:
-                if _reaches(source, writable):
-                    return "git reads its config from %s" % source
+            source = os.path.join(root, origin[len("file:"):]) if origin.startswith(
+                "file:") else None
             if key == "include.path" or key.startswith("includeif.") and key.endswith(".path"):
                 if scope in ("local", "worktree") or source is None or "%(" in value:
                     return why
                 target = os.path.join(os.path.dirname(source), os.path.expanduser(value))
                 if _reaches(target, writable):
                     return why
-            elif key.startswith("lfs.extension."):  # programs git-lfs runs
+            elif key.startswith("lfs.") and not key.endswith(LFS_KEYS):  # some name programs
                 return why
             elif (key.startswith("filter.") and key.endswith((".clean", ".smudge", ".process"))
                   and value not in LFS_FILTERS):

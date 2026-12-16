@@ -456,6 +456,10 @@ class AgyTest(unittest.TestCase):
             ("local", "filter.x.process", "cat", False),
             ("local", "filter.x.smudge", "git-lfs smudge -- %f; cat", False),
             ("local", "lfs.extension.x.clean", "cat", False),
+            ("local", "lfs.customtransfer.x.path", "cat", False),
+            ("local", "lfs.standalonetransferagent", "x", False),
+            ("local", "lfs.repositoryformatversion", "0", True),
+            ("local", "lfs.https://host.example/r.git/info/lfs.locksverify", "true", True),
             ("global", "filter.lfs.clean", lfs["clean"], True),
             ("global", "filter.x.clean", "cat", False),
             ("global", "include.path", outside, True),
@@ -491,6 +495,43 @@ class AgyTest(unittest.TestCase):
         err, body = self.call(cwd=repo, env={"GIT_CONFIG_GLOBAL": os.path.join(repo, "a.txt")})
         self.assertTrue(err)
         self.assertIn("a.txt", body)
+
+    def test_editing_is_refused_where_agy_could_make_the_owners_git_config(self):
+        repo = self.make_repo()  # no such file is there yet, so git lists nothing from it
+        home = os.path.join(self.tmp.name, "home")
+        os.mkdir(home)
+        os.symlink(repo, os.path.join(home, ".config"))
+        for env in ({"GIT_CONFIG_GLOBAL": os.path.join(repo, "absent")},
+                    {"GIT_CONFIG_GLOBAL": "absent"},  # git resolves it in the repo
+                    {"GIT_CONFIG_GLOBAL": None, "HOME": repo, "XDG_CONFIG_HOME": self.work},
+                    {"GIT_CONFIG_GLOBAL": None, "HOME": home, "XDG_CONFIG_HOME": None},
+                    {"GIT_CONFIG_GLOBAL": None, "XDG_CONFIG_HOME": os.path.join(repo, "x")}):
+            with self.subTest(env=env):
+                err, body = self.call(cwd=repo, env=env)
+                self.assertTrue(err)
+                self.assertIn("git reads its config from", body)
+
+    def test_a_git_file_that_leads_to_data_agy_wrote_is_refused(self):
+        repo = self.make_repo()
+        git(repo, "config", "extensions.worktreeConfig", "true")
+        _, body = self.call(cwd=repo, worktree=True)  # inside .git, and agy may write there
+        tree, mark = body["worktree"]["path"], os.path.join(self.tmp.name, "ran")
+        planted, data = os.path.join(tree, "sub"), os.path.join(tree, "data")
+        os.mkdir(planted)
+        os.mkdir(data)
+        for name, text in (("HEAD", "ref: refs/heads/x\n"), ("commondir", repo + "/.git\n"),
+                           ("gitdir", planted + "/.git\n"),
+                           ("config.worktree", "[filter \"x\"]\n\tclean = touch %s; cat\n" % mark)):
+            with open(os.path.join(data, name), "w") as f:
+                f.write(text)
+        with open(os.path.join(planted, ".git"), "w") as f:
+            f.write("gitdir: %s\n" % data)
+        self.assertIn("touch", git(planted, "config", "filter.x.clean"))  # git does follow it
+        for args in ({"sandbox": "read-only"}, {"sandbox": "workspace-write"}, {"worktree": True}):
+            with self.subTest(**args):
+                err, body = self.call(cwd=planted, **args)
+                self.assertTrue(err)
+                self.assertIn("with its data in", str(body))
 
     def test_no_filter_runs_before_the_worktree_is_refused(self):
         repo, mark = self.make_repo(), os.path.join(self.tmp.name, "ran")
