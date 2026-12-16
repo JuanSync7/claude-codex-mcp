@@ -1129,7 +1129,7 @@ class Codex:
         """(the model to run, why it is refused)."""
         return asked, None
 
-    def check_folder(self, run_dir):
+    def check_folder(self, sandbox, run_dir):
         """Why the agent must not start on what is in run_dir, or None. Asked last, in the
         slot: while this call waited for it, another run may have changed the folder."""
         return None
@@ -1189,13 +1189,14 @@ class Agy:
                 % agy.MODEL_FAMILY
         return model, None
 
-    def helper(self, args, run_dir, env, after_cancel=False):
-        """Run one of agy's own short commands; (stdout, why it failed or None)."""
+    def helper(self, args, env, after_cancel=False):
+        """Run one of agy's own short commands; (stdout, why it failed or None). It runs in /,
+        because agy loads the config of the folder it starts in for these too."""
         what = "agy " + " ".join(args[:2])
         late = after_cancel and CANCEL.is_set()  # then leave the call time to log itself
         limit = min(AGY_HELPER_TIMEOUT, CANCEL_GRACE / 2) if late else AGY_HELPER_TIMEOUT
         try:
-            rc, out, err, why = run_tracked([AGY_BIN] + args, run_dir, env, limit, late)
+            rc, out, err, why = run_tracked([AGY_BIN] + args, "/", env, limit, late)
         except NotStarted as e:
             return "", "%s: %s" % (what, e)
         if why == "cancelled":
@@ -1207,67 +1208,96 @@ class Agy:
         return out, None
 
     def repo(self, run_dir):
-        """(readable, protected, error) for settings() in agy.py: the repo around run_dir and
-        its git data, which for a worktree is in the main repo. An error when git does not see
-        the repo agy will see: a config or a .git file can point git at any folder."""
+        """(root, git dir, common git dir, error) of the repo around run_dir, as real paths;
+        None three times outside a repo. An error when git does not see the repo agy will
+        see: a config or a .git file can point git at any folder."""
         root = agy.repo_root(run_dir)
         if root is None:
-            return [], [], None
+            return None, None, None, None
         paths = [git(run_dir, "rev-parse", "--path-format=absolute", option)
                  for option in ("--show-toplevel", "--absolute-git-dir", "--git-common-dir")]
         if None in paths:
-            return [], [], "git cannot read the repo in %s" % root
+            return None, None, None, "git cannot read the repo in %s" % root
         top, gitdir, common = [os.path.realpath(p[:-1]) for p in paths]
         if top != root or not _under(gitdir, common):
-            return [], [], ("git takes %s for the repo of %s, with its data in %s; agy would take "
-                            "%s" % (top, run_dir, gitdir, root))
-        dot_git = os.path.join(root, ".git")
-        protected = [dot_git]
-        if common != dot_git:  # a worktree: it may be inside common, so not all of that
-            protected += [os.path.join(common, name) for name in ("config", "hooks")]
-        return [root, common], protected, None
+            return None, None, None, (
+                "git takes %s for the repo of %s, with its data in %s; agy would take %s"
+                % (top, run_dir, gitdir, root))
+        return root, gitdir, common, None
 
-    def check_folder(self, run_dir):
-        found = agy.host_config(run_dir)
-        if not found:
-            return None
-        return ("agy would run code from these files on the host, outside its sandbox: %s. "
-                "Move them out of the folder it runs in, or use another agent."
-                % ", ".join(found))
+    def edit_refusal(self, run_dir, root, gitdir, common):
+        """Why agy may not edit in run_dir, or None. The server, and the owner, run git there
+        afterwards, and git runs programs its config names. So editing needs a repo whose git
+        data agy cannot reach, with no second repo in it that git would go into."""
+        if root is None:
+            return "%s is not in a git repo" % run_dir
+        for refused in AGY_REFUSED_ROOTS:
+            for folder in (os.path.realpath(run_dir), root, gitdir, common):
+                if _under(folder, os.path.realpath(refused)):
+                    return "agy's sandbox does not guard %s, which is under %s" % (folder, refused)
+        for folder in (gitdir, common):
+            if folder != os.path.join(root, ".git") and _under(folder, root):
+                return "the repo's git data, %s, is among its files" % folder
+        index = git(root, "ls-files", "--stage", "-z")
+        if index is None:
+            return "git cannot list the files of %s" % root
+        if any(entry.startswith("160000 ") for entry in index.split("\0")):
+            return "%s has submodules" % root
+        return None
 
-    def check_start(self, sandbox, run_dir, env):
-        for root in AGY_REFUSED_ROOTS:
-            if sandbox != "read-only" and _under(os.path.realpath(run_dir), os.path.realpath(root)):
-                return ("agy's sandbox does not guard folders under %s, so it may not edit in %s. "
-                        "Use a folder elsewhere, or read-only." % (root, run_dir))
-        readable, protected, error = self.repo(run_dir)
+    def check_folder(self, sandbox, run_dir):
+        root, gitdir, common, error = self.repo(run_dir)
         if error:
             return error
-        odd = [p for p in readable + protected if not agy.nameable(p)]
+        if sandbox != "read-only":
+            error = self.edit_refusal(run_dir, root, gitdir, common)
+            if error:
+                return ("agy may not edit here: %s. Use another folder, worktree: true, or "
+                        "sandbox read-only." % error)
+        odd = [p for p in (root, gitdir, common) if p and not agy.nameable(p)]
         if odd:
             return "a permission rule cannot name a folder with ( ) or * in it: %s" % odd[0]
-        _, error = self.helper(["login", "--status"], run_dir, env)
+        found = agy.host_config(run_dir)
+        if found:
+            return ("agy would run code from these files on the host, outside its sandbox: %s. "
+                    "Move them out of the folder it runs in, or use another agent."
+                    % ", ".join(found))
+        return None
+
+    def check_start(self, sandbox, run_dir, env):
+        error = self.check_folder(sandbox, run_dir)  # also before git status and agy login
+        if error:
+            return error
+        _, error = self.helper(["login", "--status"], env)
         if error:
             return "agy is not ready (run `agy login` in a terminal): %s" % error
         return None
 
     def command(self, sandbox, run_dir, prompt, model, schema_file):
-        readable, protected, _ = self.repo(run_dir)  # check_start refused an error
-        return agy.command(AGY_BIN, sandbox, prompt, model, schema_file, readable, protected)
+        root, gitdir, common, _ = self.repo(run_dir)  # check_folder refused an error
+        readable, protected = [], []
+        if root:  # a worktree's git data is in the main repo, and git needs to read it
+            readable = [root, common]
+            protected = [os.path.join(root, ".git"), gitdir]
+            # a worktree made here is inside common, and a rule for that would cover it too
+            protected += [os.path.join(common, name) for name in (
+                "config", "config.worktree", "hooks")] if _under(root, common) else [common]
+        return agy.command(AGY_BIN, sandbox, prompt, model, schema_file, readable,
+                           sorted(set(protected)))
 
     def read(self, out, stopped, sandbox, run_dir, top, env):
         ev = agy.read_events(out)
         errors = agy.problems(ev, sandbox, run_dir)
         limited = until = None
         if errors and not stopped:  # a run cut short says nothing about the quota
-            text, failed = self.helper(["usage", "--json"], run_dir, env)
+            text, failed = self.helper(["usage", "--json"], env)
             limited, until, unknown = agy.quota(text)
             if failed or unknown:
                 errors.append("what is left of the quota is unknown: %s" % (failed or unknown))
         cleanup_error = None
         if ev["conversation"]:  # agy saves every run, with the code it read; keep none of ours
             _, cleanup_error = self.helper(
-                ["conversations", "clean", "--yes", ev["conversation"]], run_dir, env,
+                ["conversations", "clean", "--yes", ev["conversation"]], env,
                 after_cancel=True)
         try:
             host_config = agy.host_config(run_dir)
@@ -1367,7 +1397,6 @@ def run_agent(agent, args):
             fd, schema_file = tempfile.mkstemp(prefix=agent.name + "-report-", suffix=".json")
             with os.fdopen(fd, "w") as f:
                 json.dump(REPORTS[report_kind], f)
-        cmd = agent.command(sandbox, run_dir, prompt, model, schema_file)
 
         t0 = time.monotonic()
         error, out, err, rc = None, "", "", None
@@ -1379,9 +1408,10 @@ def run_agent(agent, args):
                 gated = limit_gate(agent)  # another call may have hit the limit meanwhile
                 if gated:
                     return refuse(gated["error"], gated)
-                error = agent.check_folder(run_dir)
+                error = agent.check_folder(sandbox, run_dir)
                 if error:
                     return refuse(error)
+                cmd = agent.command(sandbox, run_dir, prompt, model, schema_file)
                 started = True
                 try:
                     rc, out, err, why = run_tracked(cmd, run_dir, env)

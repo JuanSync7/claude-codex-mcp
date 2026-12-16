@@ -95,6 +95,7 @@ class AgyTest(unittest.TestCase):
         self.runlog = os.path.join(self.tmp.name, "runs.jsonl")
         self.work = os.path.join(self.tmp.name, "work")
         os.mkdir(self.work)
+        git(self.work, "init", "-q")
 
     def env(self, **extra):
         e = dict(os.environ, AGY_MCP_BIN=self.fake, AGY_MCP_MODEL="gemini-test-high",
@@ -243,6 +244,7 @@ class AgyTest(unittest.TestCase):
             with self.subTest(root):
                 folder = os.path.join(self.tmp.name, root, "lane")
                 os.makedirs(folder)
+                git(folder, "init", "-q")
                 if os.path.exists(self.calls_log):
                     os.remove(self.calls_log)
                 err, body = self.call(cwd=folder)
@@ -251,17 +253,47 @@ class AgyTest(unittest.TestCase):
                 self.assert_not_run()
                 self.assertFalse(self.call(cwd=folder, sandbox="read-only")[0])
 
+    def denied_paths(self):
+        rules = self.settings()["permissions"]["deny"]
+        os.remove(self.calls_log)
+        return {r[len("write_file("):-1] for r in rules if r.startswith("write_file(")}
+
     def test_git_metadata_is_denied_to_the_edit_tool(self):  # git on the host runs its config
         repo = os.path.realpath(self.make_repo())
         self.call(cwd=repo)
-        self.assertIn("write_file(%s/.git)" % repo, self.settings()["permissions"]["deny"])
-        os.remove(self.calls_log)
-        _, body = self.call(cwd=repo, worktree=True)
-        deny = self.settings()["permissions"]["deny"]
-        for path in (os.path.realpath(body["worktree"]["path"]) + "/.git", repo + "/.git/config",
-                     repo + "/.git/hooks"):
-            self.assertIn("write_file(%s)" % path, deny)
-        self.assertNotIn("write_file(%s/.git)" % repo, deny)  # the worktree is inside it
+        self.assertEqual(self.denied_paths(), {repo + "/.git"})
+        _, body = self.call(cwd=repo, worktree=True)  # inside .git, so that cannot be denied
+        tree = os.path.realpath(body["worktree"]["path"])
+        data = git(tree, "rev-parse", "--absolute-git-dir").strip()
+        self.assertEqual(self.denied_paths(), {tree + "/.git", os.path.realpath(data)} | {
+            repo + "/.git/" + n for n in ("config", "config.worktree", "hooks")})
+        beside = os.path.join(self.tmp.name, "beside")
+        git(repo, "worktree", "add", "-q", "-b", "beside", beside)
+        self.call(cwd=beside)
+        self.assertIn(repo + "/.git", self.denied_paths())
+
+    def test_editing_is_refused_where_git_on_the_host_could_run_what_agy_wrote(self):
+        plain = os.path.join(self.tmp.name, "plain")  # a run could make its own .git
+        os.mkdir(plain)
+        away, loose = os.path.join(self.tmp.name, "away"), os.path.join(self.tmp.name, "loose")
+        refused = os.path.join(self.tmp.name, "refused")
+        os.mkdir(refused)
+        git(self.tmp.name, "init", "-q", "--separate-git-dir", refused + "/g", away)
+        git(self.tmp.name, "init", "-q", "--separate-git-dir", loose + "/data", loose)
+        nested = self.make_repo()  # git status goes into a submodule, with that one's config
+        commit = git(nested, "rev-parse", "HEAD").strip()
+        git(nested, "update-index", "--add", "--cacheinfo", "160000,%s,sub" % commit)
+        for cwd, want in ((plain, "git repo"), (away, "does not guard"), (loose, "git data"),
+                          (nested, "submodule")):
+            with self.subTest(want):
+                err, body = self.call(cwd=cwd, sandbox="workspace-write")
+                self.assertTrue(err)
+                self.assertIn(want, body)
+                self.assertIn("read-only", body)
+                self.assertEqual(self.calls(), [])
+                err, body = self.call(cwd=cwd, sandbox="read-only")
+                self.assertFalse(err, body)
+                os.remove(self.calls_log)
 
     def test_a_repo_git_does_not_see_as_agy_would_is_refused(self):
         repo = self.make_repo()
@@ -300,13 +332,20 @@ class AgyTest(unittest.TestCase):
             for sandbox in ("read-only", "workspace-write"):
                 with self.subTest(rel=rel, sandbox=sandbox):
                     folder = tempfile.mkdtemp(dir=self.tmp.name)
+                    git(folder, "init", "-q")
                     path = os.path.join(folder, rel)
                     os.makedirs(os.path.dirname(path))
                     open(path, "w").close()
                     err, body = self.call(cwd=folder, sandbox=sandbox)
                     self.assertTrue(err)
                     self.assertIn("outside its sandbox", body)
-                    self.assert_not_run()
+                    self.assertEqual(self.calls(), [])  # not even agy login, which loads it too
+
+    def test_agys_own_commands_run_outside_the_repo(self):
+        self.call({"result": {"status": "ERROR"}})
+        helpers = [c for c in self.calls() if not c["argv"][0].startswith("--")]
+        self.assertEqual([c["argv"][0] for c in helpers], ["login", "usage", "conversations"])
+        self.assertEqual({c["cwd"] for c in helpers}, {"/"})
 
     def test_rules_and_skills_are_allowed(self):
         for rel in ("rules/r.md", "skills/s/SKILL.md", "AGENTS.md", "GEMINI.md", "rules.json",
@@ -351,7 +390,9 @@ class AgyTest(unittest.TestCase):
         self.assertEqual(self.call(tool="agy", cwd=repo, sandbox="read-only")[0], True)
 
     def test_a_repo_made_by_the_run_is_named(self):  # its config is the run's own
-        _, body = self.call({"edits": [[".git/config", ""]]})
+        sub = os.path.join(self.work, "sub")
+        os.mkdir(sub)
+        _, body = self.call({"edits": [[".git/config", ""]]}, cwd=sub)
         self.assertEqual([os.path.basename(p) for p in body["observed"]["host_config"]], [".git"])
 
     def test_config_planted_while_a_call_waits_for_its_slot_is_refused(self):
@@ -372,6 +413,35 @@ class AgyTest(unittest.TestCase):
         results.sort(key=lambda r: r["isError"])  # the answers come in either order
         self.assertEqual([r["isError"] for r in results], [False, True])
         self.assertIn("outside its sandbox", results[1]["content"][0]["text"])
+
+    def test_the_rules_are_made_for_the_repo_as_it_is_when_the_run_starts(self):
+        moved = os.path.join(self.tmp.name, "moved")
+        play = {"edits": [[os.path.join(self.work, "late"), ""]], "sleep": 1}
+        p = subprocess.Popen([sys.executable, SERVER], universal_newlines=True,
+                             env=self.env(FAKE_AGY=json.dumps(play), CODEX_MCP_MAX_PARALLEL="1"),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+        for i in range(2):
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {
+                "name": "agy", "arguments": {"prompt": "x", "cwd": self.work}}}) + "\n")
+        p.stdin.flush()
+        deadline = time.monotonic() + 20
+        while len(self.calls("login")) < 2 or len(self.calls()) < 3:  # one runs, one waits
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        os.rename(os.path.join(self.work, ".git"), moved)  # the repo's data moves meanwhile
+        with open(os.path.join(self.work, ".git"), "w") as f:
+            f.write("gitdir: %s\n" % moved)
+        for _ in range(2):
+            p.stdout.readline()
+        p.stdin.close()
+        p.wait(timeout=20)
+        p.stdout.close()
+        runs = [c["argv"] for c in self.calls() if c["argv"][0].startswith("--")]
+        self.assertEqual(len(runs), 2)
+        rule = "write_file(%s)" % os.path.realpath(moved)
+        self.assertEqual([rule in json.loads(a[a.index("--settings") + 1])["permissions"]["deny"]
+                          for a in runs], [False, True])
 
     # --- what it did --------------------------------------------------------------
 

@@ -13,7 +13,7 @@ A starting split, not a measured one; revise it from what the Codex run log and 
   - **Spend:** the owner's ChatGPT quota (notional, not billed). Every run is logged to the run log (`CODEX_MCP_LOG`, default `~/.local/state/codex-mcp/runs.jsonl`); report Codex runs' tokens alongside other spend.
 - **Antigravity** (`mcp__codex__agy`, Gemini models; listed only where `AGY_MCP_BIN` is set): the same arguments and envelope as Codex, and the same checks on its claims.
   - **Reviewer:** a second opinion on work that matters, next to Codex, or the reviewer when Codex is `limited` and the item cannot wait. `report: "review"`, `sandbox: "read-only"`; it cannot run tests there, so run them yourself. Codex or Claude reviews its work.
-  - **Doer:** well-scoped tasks, when Codex is `limited` or for a second attempt. `worktree: true`, `report: "task"`, `sandbox: "workspace-write"`, in a repo that is not under `/tmp` or `/dev/shm` (refused there). It cannot commit; review the worktree diff and commit it yourself.
+  - **Doer:** well-scoped tasks, when Codex is `limited` or for a second attempt. `worktree: true`, `report: "task"`, `sandbox: "workspace-write"`, in a repo without submodules that is not under `/tmp` or `/dev/shm` (refused otherwise). It cannot commit; review the worktree diff and commit it yourself.
   - **Read** `observed.tool_errors` and `observed.host_config` on every result: a run whose tools were denied can still say `ok`, and a file in `host_config` would run on the host next time.
   - **Not for:** what Codex is not for, and no company code until the owner has confirmed the account's telemetry is off.
   - **Spend:** the owner's Antigravity plan quota (notional, not billed), in the same run log with `agent: "agy"`.
