@@ -175,11 +175,15 @@ data `agy` cannot reach. It is refused:
   (`AGY_MCP_REFUSED_ROOTS`): `agy`'s edit tool may write anywhere under `/tmp`, and its shell
   cannot start under `/dev/shm`;
 - when the git data lies among the repo's files, other than in `.git`;
-- in a repo with submodules, because `git status` goes into each one with that one's config.
+- in a repo with submodules, because `git status` goes into each one with that one's config;
+- when the git config includes a file, or runs a filter, that lies among the repo's files or under
+  the folders above.
 
-A run can still make a new repo in a subfolder. It shows in `files_changed` as that folder, or in
-`observed.host_config` when it is `cwd` itself. Do not run git inside it before you have read its
-`.git/config`.
+A run can still make a new repo in a subfolder. It shows in `files_changed` as that folder (not
+when the repo ignores it), or in `observed.host_config` when it is `cwd` itself. Do not run git
+inside it before you have read its `.git/config`. For that reason `agy` refuses to run, also
+read-only, in any repo that lies inside another one; worktrees and submodules of the outer repo are
+not refused for that. The `codex` tool has no such check.
 
 The folder's config is checked just before `agy` starts, so a run that waited for a slot does not
 start on what the one before it left. Calls that run at the same time in one shared tree can still

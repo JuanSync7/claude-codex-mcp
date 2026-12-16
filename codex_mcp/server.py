@@ -52,6 +52,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import subprocess
@@ -852,10 +853,14 @@ def tool_result(text, is_error=False):
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
+# The server's own git runs no hooks and no fsmonitor: they are programs a repo names, and an
+# agent may have written them.
+GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull]
+
+
 def git(cwd, *args):
-    """stdout of a git command, or None if it fails (e.g. not a repo). fsmonitor is off
-    because it is a program named in the repo's config, which an agent may have written."""
-    p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", cwd] + list(args), stdin=subprocess.DEVNULL,
+    """stdout of a git command, or None if it fails (e.g. not a repo)."""
+    p = subprocess.run(GIT + ["-C", cwd] + list(args), stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return p.stdout.decode("utf-8", "surrogateescape") if p.returncode == 0 else None
 
@@ -896,7 +901,7 @@ def make_worktree(cwd, owner):
     name = "%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), secrets.token_hex(3))
     path = os.path.join(common, owner + "-worktrees", name)
     branch = "%s/%s" % (owner, name)
-    p = subprocess.run(["git", "-C", top, "worktree", "add", "-q", "-b", branch, path, "HEAD"],
+    p = subprocess.run(GIT + ["-C", top, "worktree", "add", "-q", "-b", branch, path, "HEAD"],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, universal_newlines=True)
     if p.returncode != 0:
@@ -949,7 +954,7 @@ def remove_worktree(cwd, worktree):
     top = (git(cwd, "rev-parse", "--show-toplevel") or "").strip()
     for args in (["worktree", "remove", "--force", worktree["path"]],
                  ["branch", "-D", worktree["branch"]]):
-        p = subprocess.run(["git", "-C", top] + args, stdin=subprocess.DEVNULL,
+        p = subprocess.run(GIT + ["-C", top] + args, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            universal_newlines=True)
         if p.returncode != 0:
@@ -1129,6 +1134,10 @@ class Codex:
         """(the model to run, why it is refused)."""
         return asked, None
 
+    def check_source(self, cwd):
+        """Why the server must not make a worktree of the repo around cwd, or None."""
+        return None
+
     def check_folder(self, sandbox, run_dir):
         """Why the agent must not start on what is in run_dir, or None. Asked last, in the
         slot: while this call waited for it, another run may have changed the folder."""
@@ -1223,7 +1232,49 @@ class Agy:
             return None, None, None, (
                 "git takes %s for the repo of %s, with its data in %s; agy would take %s"
                 % (top, run_dir, gitdir, root))
+        folder = root
+        while folder != os.path.dirname(folder):
+            outer = agy.repo_root(os.path.dirname(folder))
+            if outer is None:
+                break
+            if not _under(common, os.path.realpath(os.path.join(outer, ".git"))):
+                return None, None, None, (
+                    "%s is a repo inside the repo %s. A run in the outer one could have made it, "
+                    "and git runs programs its config names, so agy is not run there"
+                    % (folder, outer))
+            folder = outer  # a worktree or submodule of the outer repo
         return root, gitdir, common, None
+
+    def check_source(self, cwd):
+        return self.repo(cwd)[3]
+
+    def writable_config(self, root):
+        """The first git config entry that names a file agy can write, as "key = value", or
+        None. An included file can name programs; a filter is one, and git status runs it."""
+        listed = git(root, "config", "--show-origin", "-z", "--list")
+        if listed is None:
+            return "(git cannot list its config)"
+        dot_git = os.path.realpath(os.path.join(root, ".git"))  # denied to agy
+        writable = [root] + [os.path.realpath(p) for p in AGY_REFUSED_ROOTS]
+        parts = listed.split("\0")
+        for origin, entry in zip(parts[::2], parts[1::2]):
+            key, _, value = entry.partition("\n")
+            base, words = root, []
+            if key == "include.path" or key.startswith("includeif.") and key.endswith(".path"):
+                if origin.startswith("file:"):  # relative to the file that includes it
+                    base = os.path.dirname(os.path.join(root, origin[len("file:"):]))
+                words = [value]
+            elif key.startswith("filter.") and key.endswith((".clean", ".smudge", ".process")):
+                try:
+                    words = [w for w in shlex.split(value)
+                             if "/" in w or os.path.isfile(os.path.join(root, w))]
+                except ValueError:
+                    return "%s = %s" % (key, value)
+            for word in words:
+                path = os.path.realpath(os.path.join(base, os.path.expanduser(word)))
+                if any(_under(path, w) for w in writable) and not _under(path, dot_git):
+                    return "%s = %s" % (key, value)
+        return None
 
     def edit_refusal(self, run_dir, root, gitdir, common):
         """Why agy may not edit in run_dir, or None. The server, and the owner, run git there
@@ -1243,6 +1294,9 @@ class Agy:
             return "git cannot list the files of %s" % root
         if any(entry.startswith("160000 ") for entry in index.split("\0")):
             return "%s has submodules" % root
+        named = self.writable_config(root)
+        if named:
+            return "its git config names a file agy could write: %s" % named
         return None
 
     def check_folder(self, sandbox, run_dir):
@@ -1356,6 +1410,9 @@ def run_agent(agent, args):
 
     worktree, run_dir = None, cwd
     if want_wt:
+        refused = agent.check_source(cwd)
+        if refused:
+            return tool_result(refused, True)
         try:
             worktree, run_dir = make_worktree(cwd, agent.name)
         except (ValueError, RuntimeError) as e:

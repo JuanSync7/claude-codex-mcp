@@ -393,7 +393,87 @@ class AgyTest(unittest.TestCase):
         sub = os.path.join(self.work, "sub")
         os.mkdir(sub)
         _, body = self.call({"edits": [[".git/config", ""]]}, cwd=sub)
+        err, text = self.call(cwd=sub)  # and the next call does not trust it
+        self.assertTrue(err)
+        self.assertIn("git", str(text))
         self.assertEqual([os.path.basename(p) for p in body["observed"]["host_config"]], [".git"])
+
+    def test_a_repo_in_a_repo_is_refused(self):
+        """A run in the outer one could have made it, so the server runs no git in it."""
+        outer = self.make_repo()
+        inner, mark = os.path.join(outer, "inner"), os.path.join(self.tmp.name, "ran")
+        git(outer, "clone", "-q", outer, inner)
+        git(inner, "config", "filter.x.smudge", "touch %s; cat" % mark)
+        with open(os.path.join(inner, ".git", "info", "attributes"), "w") as f:
+            f.write("* filter=x\n")
+        for args in ({"sandbox": "read-only"}, {"sandbox": "workspace-write"}, {"worktree": True}):
+            with self.subTest(**args):
+                if os.path.exists(self.calls_log):
+                    os.remove(self.calls_log)
+                err, body = self.call(cwd=inner, **args)
+                self.assertTrue(err)
+                self.assertIn("inside the repo", str(body))
+                self.assertEqual(self.calls(), [])
+                self.assertFalse(os.path.exists(mark), "git ran the inner repo's filter")
+        self.assertEqual(self.worktrees(inner), (1, 0))
+
+    def test_a_worktree_kept_inside_its_repo_is_not_a_repo_in_a_repo(self):
+        repo = self.make_repo()
+        tree = os.path.join(repo, ".worktrees", "x")
+        git(repo, "worktree", "add", "-q", "-b", "x", tree)
+        err, body = self.call(cwd=tree, sandbox="workspace-write")
+        self.assertFalse(err, body)
+
+    def test_editing_is_refused_where_git_config_names_a_file_agy_can_write(self):
+        refused = os.path.join(self.tmp.name, "refused")
+        os.mkdir(refused)
+        outside = os.path.join(self.tmp.name, "outside")
+        for key, value, ok in (
+                ("include.path", refused + "/absent.conf", False),
+                ("include.path", "../.gitconfig", False),  # relative to .git/config
+                ("includeIf.gitdir:/nowhere/.path", "../absent", False),
+                ("include.path", outside, True),
+                ("filter.x.clean", "./tools/clean.sh %f", False),
+                ("filter.x.process", "sh calc.py", False),
+                ("filter.x.smudge", "'%s/a b' --x" % refused, False),
+                ("filter.x.clean", "cat 'unclosed", False),  # cannot be told: refused
+                ("filter.lfs.clean", "git-lfs clean -- %f", True),
+                ("filter.x.clean", outside + "/bin/strip", True)):
+            with self.subTest(key=key, value=value):
+                repo = self.make_repo()
+                with open(os.path.join(repo, "calc.py"), "w") as f:
+                    f.write("x")
+                git(repo, "config", key, value)
+                err, body = self.call(cwd=repo, sandbox="workspace-write")
+                self.assertEqual(err, not ok, body)
+                if not ok:
+                    self.assertIn(key.lower(), body.lower())
+                    self.assertIn("read-only", body)
+                shutil.rmtree(repo)
+
+    def test_a_filter_kept_in_the_repo_is_refused_in_a_worktree_too(self):
+        repo = self.make_repo()
+        git(repo, "config", "filter.x.clean", "./clean.sh")
+        err, body = self.call(cwd=repo, worktree=True)  # which is inside .git
+        self.assertTrue(err)
+        self.assertIn("filter.x.clean", str(body))
+        self.assertEqual(self.worktrees(repo), (1, 0))
+
+    def test_the_servers_own_git_runs_no_hooks(self):
+        repo, mark = self.make_repo(), os.path.join(self.tmp.name, "hooked")
+        for name in ("post-checkout", "post-index-change"):
+            hook = os.path.join(repo, ".git", "hooks", name)
+            os.makedirs(os.path.dirname(hook), exist_ok=True)
+            with open(hook, "w") as f:
+                f.write("#!/bin/sh\necho %s >> %s\n" % (name, mark))
+            os.chmod(hook, 0o755)
+        for args in ({"worktree": True}, {"sandbox": "workspace-write"}):
+            for name in os.listdir(repo):  # a stale index entry, so git status rewrites it
+                if name != ".git":
+                    os.utime(os.path.join(repo, name), (1, 1))
+            err, body = self.call(cwd=repo, **args)
+            self.assertFalse(err, body)
+            self.assertFalse(os.path.exists(mark), args)
 
     def test_config_planted_while_a_call_waits_for_its_slot_is_refused(self):
         play = {"edits": [[".agents/hooks.json", "{}"]], "sleep": 1}
